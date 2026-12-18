@@ -58,6 +58,10 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
   let receiverIsClient = edge ? !channel.isClient : channel.isClient
   // The configured edge is relative to the Mac, which can itself be the client.
   let clientSide = edge && channel.isClient ? opposite.get(edge) : edge
+  function logReady(side: string) {
+    let macEdge = receiverIsClient ? side : opposite.get(side)
+    console.log(`Control enabled. Client (${side}). Move past the Mac's ${macEdge} edge. Press Esc on the Mac to return.`)
+  }
   function logCrossing(event: string, side?: unknown) {
     if (!onReceiver && event.startsWith("move ")) onReceiver = true
     else if (onReceiver && event === "release") onReceiver = false
@@ -74,7 +78,7 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
   })
   let heartbeat = setInterval(() => {
     if (channel.socket.destroyed) return
-    if (Date.now() - lastPing > 10000) return channel.fail(new Error("Remote control timed out."))
+    if (Date.now() - lastPing > 10000) return channel.fail(new Error("Remote control timed out."), true)
     channel.send({ type: "control", event: "ping" })
   }, 2000)
   channel.once("close", () => {
@@ -95,8 +99,10 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
     child.on("exit", () => fail(new Error("Input helper stopped.")))
     createInterface({ input: child.stdout }).on("line", (event) => {
       if (closed || channel.socket.destroyed) return
-      if (event === "ready") {
-        console.log(`Control enabled. Move past the ${edge} edge. Press Esc to return.`)
+      if (event === "ready" && edge && clientSide) {
+        logReady(clientSide)
+        // Older receivers already understand ping and ignore the optional side.
+        channel.send({ type: "control", event: "ping", clientSide })
         return
       }
       forward(event)
@@ -106,6 +112,10 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
   channel.on("control", (event: unknown, side: unknown) => {
     if (event === "ping") {
       lastPing = Date.now()
+      if (!edge && !clientSide && typeof side === "string" && opposite.has(side)) {
+        clientSide = side
+        logReady(side)
+      }
       return
     }
     if (typeof event === "string" && event.length <= 32) {
@@ -114,7 +124,7 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
       if (!edge && helper && validInput(event)) {
         if (helper.stdin!.writableLength > 65536) throw new Error("Remote input helper is unresponsive.")
         helper.stdin!.write(event + "\n")
-        logCrossing(event, side)
+        logCrossing(event, clientSide ?? side)
         return
       }
     }

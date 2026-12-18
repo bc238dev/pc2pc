@@ -37,7 +37,7 @@ export class SecureChannel extends EventEmitter {
     this.key = key
     socket.setNoDelay(true)
     socket.setKeepAlive(true, 10000)
-    socket.setTimeout(15000, () => this.fail(new Error("Peer handshake or connection timed out.")))
+    socket.setTimeout(15000, () => this.fail(new Error("Peer handshake or connection timed out."), true))
     socket.on("data", (data) => {
       try {
         if (typeof data === "string") throw new Error("Encrypted sockets require binary data.")
@@ -52,7 +52,7 @@ export class SecureChannel extends EventEmitter {
     socket.on("error", (error) => {
       let { code } = error as NodeJS.ErrnoException
       this.closeReason = `Socket error${code ? ` (${code})` : ""}: ${error.message}`
-      this.emit("fault", error)
+      this.emit("fault", error, true)
     })
     socket.on("close", (hadError) =>
       this.emit(
@@ -67,9 +67,9 @@ export class SecureChannel extends EventEmitter {
     )
     socket.write(this.hello)
   }
-  fail(error: unknown) {
+  fail(error: unknown, retryable = false) {
     this.closeReason = `Local connection failure: ${error instanceof Error ? error.message : error}`
-    this.emit("fault", error)
+    this.emit("fault", error, retryable)
     this.socket.destroy()
   }
   pause() {

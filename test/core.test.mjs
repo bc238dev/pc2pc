@@ -131,6 +131,7 @@ test("authenticated control coexists with clipboard frames and closes both helpe
   let log = t.mock.method(console, "log", () => {})
   startControl(b, mac.edge, fake("mac", `
     fs.writeFileSync(file, process.argv.slice(2).join(" ") + " ")
+    console.log("ready")
     console.log("move 17 33\\nmove 18 33\\nbutton 0 1\\nkey 65 1\\nscroll 0 -120\\nrelease")
   `))
   startControl(a, undefined, fake("win", `
@@ -149,7 +150,12 @@ test("authenticated control coexists with clipboard frames and closes both helpe
   await until(() => read("mac").endsWith("closed") && read("win").endsWith("closed"))
   assert.equal(read("mac"), "left 1920 1080 closed")
   assert.equal(read("win"), "move 17 33\nmove 18 33\nbutton 0 1\nkey 65 1\nscroll 0 -120\nrelease\nclosed")
-  let crossings = log.mock.calls.map(call => call.arguments[0]).filter(line => line.includes(" In "))
+  let lines = log.mock.calls.map(call => call.arguments[0])
+  let ready = lines.filter(line => line.startsWith("Control enabled."))
+  assert.equal(ready.length, 2)
+  assert.equal(ready[0], ready[1])
+  assert.match(ready[0], /Client \(left\).*Mac's left edge.*Esc/)
+  let crossings = lines.filter(line => line.includes(" In "))
   assert.deepEqual(crossings.map(line => line.replace(/^\[.+\] /, "")),
     ["In client (left)", "In server", "In client (left)", "In server"])
 })

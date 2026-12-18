@@ -1,6 +1,6 @@
 # pc2pc
 
-Sync clipboard text, images, files and folders between two computers on the same network.
+Safely sync clipboard text, images, files and folders between two computers on the same network.
 
 ## Setup on both computers
 
@@ -16,7 +16,7 @@ On A, run `pc2pc`. On B, use A’s displayed IP, for example `pc2pc connect 192.
 
 Enter the same passphrase (5–12 characters) on both. After **Paired**, copy and paste normally. The pairing key is saved for next time. Add `--reset` on both to change it.
 
-**All new copies sync automatically, including passwords.** Use trusted computers. Press Ctrl+C to stop. To reconnect, repeat the connect command.
+**All new copies sync automatically, including passwords.** Use trusted computers. If the server stops or is offline, the client retries every 5 seconds. Press Ctrl+C on the client to stop reconnecting.
 
 While controlling Windows or Linux from a Mac, **Command** acts as **Ctrl** for all shortcuts, including Cmd+Z for undo and Cmd+C for copy. It no longer sends the Windows or Super key. Press Esc to return to the Mac.
 

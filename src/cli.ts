@@ -18,7 +18,7 @@ import { controlMode, startControl } from "./control.ts"
 let help = `${pkg.name} — share clipboards and control Windows or Linux from a Mac
 
   pc2pc [listen] [--bind <local-IP>]
-  pc2pc connect <host>
+  pc2pc connect <host>    Retry every 5 seconds if the server is offline
 
 Enter the same passphrase (5–12 characters) on both computers once.
 The pairing key is saved after a successful connection.
@@ -96,19 +96,31 @@ async function main() {
   mkdirSync(cache, { recursive: true, mode: 0o700 })
   let clipboard = process.platform === "linux" ? new LinuxClipboard() : new NativeClipboard()
   let active: SecureChannel | undefined, server: net.Server | undefined
+  let retry: NodeJS.Timeout | undefined
+  let attempts = 0
   let stopping = false
   function stop() {
     if (stopping) return
     stopping = true
+    clearTimeout(retry)
     server?.close()
     active?.close()
     clipboard.close()
   }
+  function connect() {
+    console.log(attempts ? `Reconnecting to ${host}:${port} (attempt ${attempts})…` : `Connecting to ${host}:${port}…`)
+    attach(net.connect(port, host))
+  }
   function attach(socket: net.Socket) {
     if (stopping || active) return socket.destroy()
     let channel = new SecureChannel(socket, key, mode === "connect", control)
+    let canRetry = true
     active = channel
     active.once("ready", (peerControl) => {
+      if (attempts) {
+        console.log(`Reconnected to ${host}:${port}.`)
+        attempts = 0
+      }
       if (control && peerControl === (control === "send" ? "receive" : "send"))
         startControl(channel, edge)
       else if (control || peerControl)
@@ -116,7 +128,8 @@ async function main() {
       onPaired?.()
       onPaired = undefined
     })
-    active.on("fault", (error) => {
+    active.on("fault", (error, retryable) => {
+      if (!retryable) canRetry = false
       console.error(`Connection failed: ${error.message}`)
       if (/unable to authenticate/i.test(error.message) && passphrase === undefined)
         console.error("Check that the passphrases match. Restart with --reset to enter a new one.")
@@ -126,6 +139,12 @@ async function main() {
       if (stopping) return
       console.log(`Disconnected: ${reason}`)
       if (mode === "connect") {
+        if (canRetry) {
+          attempts++
+          console.log("Reconnecting in 5 seconds. Press Ctrl+C to stop.")
+          retry = setTimeout(connect, 5000)
+          return
+        }
         process.exitCode = 1
         stop()
       }
@@ -137,11 +156,7 @@ async function main() {
   try {
     await clipboard.read()
     if (stopping) return
-    if (mode === "connect") {
-      console.log(`Connecting to ${host}:${port}…`)
-      attach(net.connect(port, host))
-      return
-    }
+    if (mode === "connect") return connect()
     let bind = values.bind ?? "0.0.0.0"
     server = net.createServer(attach)
     server.on("error", (error) => {
