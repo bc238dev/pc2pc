@@ -14,9 +14,9 @@ import { LinuxClipboard } from "./linux.ts"
 import { runLinuxControl } from "./linux-control.ts"
 import { ClipboardHub } from "./session.ts"
 import { DEFAULT_LIMIT } from "./transfer.ts"
-import { controlMode, startControl, MacInput } from "./control.ts"
+import { compatibleControl, controlMode, startControl, InputRouter } from "./control.ts"
 
-let help = `${pkg.name} — share clipboards and control Windows or Linux from a Mac
+let help = `${pkg.name} — share clipboards, mouse and keyboard
 
   pc2pc [listen] [--bind <local-IP>]
   pc2pc connect <host> [--side <name>]
@@ -24,11 +24,12 @@ let help = `${pkg.name} — share clipboards and control Windows or Linux from a
 Enter the same passphrase (5–12 characters) on all computers once.
 New copies sync to all connected clients. Each connection needs a unique side name.
 The pairing key is saved after a successful connection.
-Windows clients allow the paired Mac server to control their mouse and keyboard.
+Windows servers share their mouse with Mac clients. Mac servers share mouse and
+keyboard with Windows clients and opted-in Linux clients.
 
   --side <name>       Client position: left (default), right, top, bottom, left2, etc.
-  --control <edge>    Mac screen edge (default for clients without --side)
-  --allow-control     Accept control on Linux or Windows (automatic on Windows clients)
+  --control <edge>    Server screen edge (default for clients without --side)
+  --allow-control     Accept Mac input on Linux or Windows (default on Windows clients)
   --clipboard-only    Disable mouse and keyboard sharing
   --reset             Prompt again and replace the saved key after pairing
   PC2PC_PASSPHRASE    Environment override for unattended use
@@ -109,7 +110,7 @@ async function main() {
   let hub = new ClipboardHub(clipboard, { cache, limit })
   let active = new Set<SecureChannel>()
   let sides = new ServerSides()
-  let mac = new MacInput()
+  let router = new InputRouter()
   let server: net.Server | undefined
   let retry: NodeJS.Timeout | undefined
   let attempts = 0
@@ -140,8 +141,8 @@ async function main() {
         console.log(`Reconnected to ${host}:${port}.`)
         attempts = 0
       }
-      if (channel.control && peerControl === (channel.control === "send" ? "receive" : "send"))
-        startControl(channel, mode === "listen" && edge ? sideEdge(channel.side) : edge, { mac, log })
+      if (channel.control && compatibleControl(channel.control, peerControl))
+        startControl(channel, mode === "listen" && edge ? sideEdge(channel.side) : edge, { router, log })
       else if (control || peerControl)
         console.log(`${peer}Clipboard only. Mouse and keyboard sharing is disabled, unsupported or in use.`)
       onPaired?.()

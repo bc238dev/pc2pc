@@ -10,7 +10,7 @@ import { SecureChannel, parseKey } from "../src/secure-channel.ts"
 import { Receiver, prepareFiles, prepareContent, sendBundle, safeRelative } from "../src/transfer.ts"
 import { ClipboardHub } from "../src/session.ts"
 import { ServerSides, sideEdge } from "../src/sides.ts"
-import { MacInput, controlMode, macShortcuts, startControl, validInput } from "../src/control.ts"
+import { InputRouter, compatibleControl, controlMode, macShortcuts, startControl, validInput } from "../src/control.ts"
 
 function temporary(t) {
   let root = fs.mkdtempSync(path.join(os.tmpdir(), "pc2pc-bridge-test-"))
@@ -71,22 +71,62 @@ test("authenticated encrypted messages travel in both directions", async (t) => 
   b.send({ type: "reply" })
   assert.equal((await reverse)[0].type, "reply")
 })
-test("Mac servers default to left and Windows clients accept control", () => {
+test("control roles default to the server sending on supported platforms", () => {
   assert.deepEqual(controlMode("listen", {}, "darwin"), { role: "send", edge: "left" })
   assert.deepEqual(controlMode("connect", {}, "win32"), { role: "receive" })
   assert.deepEqual(controlMode("listen", { control: "right" }, "darwin"), { role: "send", edge: "right" })
   assert.deepEqual(controlMode("connect", { "allow-control": true }, "win32"), { role: "receive" })
-  assert.deepEqual(controlMode("listen", {}, "win32"), {})
-  assert.deepEqual(controlMode("connect", {}, "darwin"), {})
+  assert.deepEqual(controlMode("listen", {}, "win32"), { role: "send-mouse", edge: "left" })
+  assert.deepEqual(controlMode("connect", {}, "darwin"), { role: "receive-mouse" })
   assert.deepEqual(controlMode("connect", {}, "linux"), {})
   assert.deepEqual(controlMode("connect", { "allow-control": true }, "linux"), { role: "receive" })
   assert.deepEqual(controlMode("listen", { "clipboard-only": true }, "darwin"), {})
   assert.deepEqual(controlMode("connect", { "clipboard-only": true }, "win32"), {})
-  assert.throws(() => controlMode("listen", { control: "right" }, "win32"))
+  assert.deepEqual(controlMode("listen", { control: "right" }, "win32"), { role: "send-mouse", edge: "right" })
   assert.throws(() => controlMode("listen", { control: "up" }, "darwin"))
-  assert.throws(() => controlMode("connect", { "allow-control": true }, "darwin"))
+  assert.deepEqual(controlMode("connect", { "allow-control": true }, "darwin"), { role: "receive-mouse" })
   assert.throws(() => controlMode("listen", { control: "left", "clipboard-only": true }, "darwin"))
 })
+test("Windows and Mac negotiate mouse only and respect clipboard-only mode", () => {
+  assert.equal(compatibleControl("send-mouse", "receive-mouse"), true)
+  assert.equal(compatibleControl("receive-mouse", "send-mouse"), true)
+  assert.equal(compatibleControl("receive-mouse", "send"), false)
+  assert.equal(compatibleControl("send-mouse", "receive"), false)
+  assert.deepEqual(controlMode("listen", { "clipboard-only": true }, "win32"), {})
+  assert.deepEqual(controlMode("connect", { "clipboard-only": true }, "darwin"), {})
+  assert.deepEqual(controlMode("listen", { "allow-control": true }, "win32"), { role: "receive" })
+  assert.deepEqual(controlMode("connect", { control: "top" }, "darwin"), { role: "send", edge: "top" })
+  assert.throws(() => controlMode("listen", { control: "up" }, "win32"))
+})
+
+for (let [side, y] of [["top", 1077], ["bottom", 3]]) {
+  test(`Windows sends mouse events to the Mac on the ${side} edge`, async t => {
+    let folder = temporary(t)
+    let file = path.join(folder, "mouse")
+    let { a, b } = await pair(t, undefined, "receive-mouse", "send-mouse", new ServerSides(), side)
+    let [client, server] = await Promise.all([once(a, "ready"), once(b, "ready")])
+    assert.ok(compatibleControl(a.control, client[0]) && compatibleControl(b.control, server[0]))
+    let lines = []
+    let log = line => lines.push(line)
+    startControl(b, sideEdge(b.side), { log, command: [process.execPath, "-e", `
+      process.stdin.once("data", chunk => {
+        require("node:assert/strict").equal(String(chunk), "add 1 ${side} ${side} 1921 1081\\n")
+        console.log("1 ready\\n1 move 960 ${y}\\n1 button 0 1\\n1 release")
+      })
+    `] })
+    startControl(a, undefined, { log, command: [process.execPath, "-e", `
+      process.stdin.on("data", chunk => require("node:fs").appendFileSync(process.argv[1], chunk))
+      console.log("screen 1921 1081")
+    `, file] })
+    await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("release\n"))
+    assert.equal(fs.readFileSync(file, "utf8"), `move 960 ${y}\nbutton 0 1\nrelease\n`)
+    assert.equal(lines.filter(line => line.includes(`PC's ${side} edge`)).length, 2)
+    let fault = once(a, "fault")
+    b.send({ type: "control", event: "key 65 1" })
+    assert.match((await fault)[0].message, /Invalid remote input/)
+  })
+}
+
 test("Mac Command and Control share remote Ctrl across shortcuts and releases", () => {
   let translate = (...events) => {
     let sent = []
@@ -479,7 +519,7 @@ test("server broadcasts new copies and relays accepted text, images and folders 
 })
 
 test("one Mac helper routes input to the named client and survives peer loss", async (t) => {
-  let sides = new ServerSides(), mac = new MacInput()
+  let sides = new ServerSides(), router = new InputRouter()
   let command = [process.execPath, "-e", `
     require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
       let [action, id, edge, name] = line.split(" ")
@@ -492,7 +532,7 @@ test("one Mac helper routes input to the named client and survives peer loss", a
     let events = []
     a.on("control", event => events.push(event))
     await once(a, "ready")
-    startControl(b, "left", { mac, command, log() {} })
+    startControl(b, "left", { router, command, log() {} })
     a.send({ type: "control", event: "screen 800 600" })
     await until(() => events.length)
     return { a, events }

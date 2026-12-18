@@ -1,7 +1,9 @@
-param([switch]$SelfTest)
+param([switch]$SelfTest, [switch]$SendMouse)
 $ErrorActionPreference = 'Stop'
 Add-Type @'
 using System;
+using System.Threading;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
@@ -108,5 +110,263 @@ public static class DesktopInput {
         } finally { Release(); }
     }
 }
+
+// One low-level hook routes the PC mouse to the paired Mac at each outside edge.
+public static class MouseSender {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Point {
+        public int x, y;
+        public Point(int x, int y) { this.x = x; this.y = y; }
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect {
+        public int left, top, right, bottom;
+        public Rect(int l, int t, int r, int b) { left = l; top = t; right = r; bottom = b; }
+        public bool Contains(Point p) { return p.x >= left && p.x < right && p.y >= top && p.y < bottom; }
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MouseInfo {
+        public Point point;
+        public uint data, flags, time;
+        public UIntPtr extra;
+    }
+    delegate IntPtr Hook(int code, IntPtr message, IntPtr data);
+    delegate bool MonitorProc(IntPtr monitor, IntPtr dc, ref Rect bounds, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorProc callback, IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int type, Hook callback, IntPtr module, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+    [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll")] static extern int GetMessage(IntPtr msg, IntPtr window, uint first, uint last);
+    [DllImport("user32.dll")] static extern UIntPtr SetTimer(IntPtr window, UIntPtr id, uint ms, IntPtr callback);
+    [DllImport("user32.dll")] static extern bool KillTimer(IntPtr window, UIntPtr id);
+
+    class Screen {
+        public string id, edge, name;
+        public int width, height;
+        public bool horizontal { get { return edge == "left" || edge == "right"; } }
+        public bool forward { get { return edge == "right" || edge == "bottom"; } }
+        public int extent { get { return (horizontal ? width : height) - 1; } }
+        public int length { get { return (horizontal ? height : width) - 1; } }
+    }
+    static List<Screen> screens = new List<Screen>();
+    static List<Rect> monitors = new List<Rect>();
+    static Screen active;
+    static Rect source;
+    static int depth, offset, section, count;
+    static Hook callback = Handle;
+    static ConcurrentQueue<string> commands = new ConcurrentQueue<string>();
+    static BlockingCollection<string> output = new BlockingCollection<string>(4096);
+    static volatile bool stopping;
+
+    static void Emit(string id, string line) {
+        // Never wait on a pipe inside the hook. A stalled reader must release the PC.
+        if (!output.TryAdd(id + " " + line)) stopping = true;
+    }
+    static void Configure(string line) {
+        string[] args = line.Split(' ');
+        if (args[0] == "remove") {
+            if (active != null && active.id == args[1]) Leave();
+            screens.RemoveAll(s => s.id == args[1]);
+        } else if (args[0] == "add") {
+            screens.Add(new Screen { id = args[1], edge = args[2], name = args[3],
+                width = int.Parse(args[4]), height = int.Parse(args[5]) });
+            screens.Sort((a,b) => StringComparer.Ordinal.Compare(a.name, b.name));
+            Emit(args[1], "ready");
+        }
+    }
+
+    // Use physical monitor rectangles, including negative origins. A seam or
+    // a gap before another display in this row/column is never a remote edge.
+    static bool Enter(Point p, int dx, int dy) {
+        // A fast move can be reported beyond the last pixel before Windows clips it.
+        if (!monitors.Exists(m => m.Contains(p))) {
+            Point previous = new Point(p.x-dx, p.y-dy);
+            Rect origin = monitors.Find(m => m.Contains(previous));
+            if (!origin.Contains(previous)) return false;
+            p.x = Math.Max(origin.left, Math.Min(origin.right-1, p.x));
+            p.y = Math.Max(origin.top, Math.Min(origin.bottom-1, p.y));
+        }
+        foreach (Rect r in monitors) {
+            if (!r.Contains(p)) continue;
+            if (dx < 0 && p.x == r.left && !monitors.Exists(m => m.right <= p.x && p.y >= m.top && p.y < m.bottom)
+                && Target("left", r, p)) return true;
+            if (dx > 0 && p.x == r.right-1 && !monitors.Exists(m => m.left > p.x && p.y >= m.top && p.y < m.bottom)
+                && Target("right", r, p)) return true;
+            if (dy < 0 && p.y == r.top && !monitors.Exists(m => m.bottom <= p.y && p.x >= m.left && p.x < m.right)
+                && Target("top", r, p)) return true;
+            if (dy > 0 && p.y == r.bottom-1 && !monitors.Exists(m => m.top > p.y && p.x >= m.left && p.x < m.right)
+                && Target("bottom", r, p)) return true;
+            return false;
+        }
+        return false;
+    }
+    static bool Target(string edge, Rect r, Point p) {
+        List<Screen> targets = screens.FindAll(s => s.edge == edge);
+        if (targets.Count == 0) return false;
+        source = r;
+        count = targets.Count;
+        double scaled = targets[0].horizontal ? (double)(p.y-r.top)/(r.bottom-r.top) : (double)(p.x-r.left)/(r.right-r.left);
+        scaled *= count;
+        section = (int)scaled;
+        active = targets[section];
+        offset = (int)((scaled-section)*active.length);
+        depth = Math.Min(3, active.extent);
+        return true;
+    }
+    static string Position() {
+        int pos = active.forward ? depth : active.extent-depth;
+        return active.horizontal ? "move " + pos + " " + offset : "move " + offset + " " + pos;
+    }
+    static bool Move(int dx, int dy) {
+        depth = Math.Min(active.extent, depth + (active.horizontal ? dx : dy) * (active.forward ? 1 : -1));
+        offset = Math.Max(0, Math.Min(active.length, offset + (active.horizontal ? dy : dx)));
+        return depth >= 0;
+    }
+    static Point Restore() {
+        double ratio = (section + (double)offset/Math.Max(1, active.length))/count;
+        if (active.horizontal) return new Point(active.forward ? source.right-12 : source.left+12,
+            source.top + (int)(ratio*(source.bottom-source.top-1)));
+        return new Point(source.left + (int)(ratio*(source.right-source.left-1)),
+            active.forward ? source.bottom-12 : source.top+12);
+    }
+    static void Leave() {
+        if (active == null) return;
+        Point p = Restore();
+        Emit(active.id, "release");
+        active = null;
+        SetCursorPos(p.x, p.y);
+    }
+
+    static bool Capture(int message, MouseInfo info) {
+        if ((info.flags & 1) != 0 || stopping) return false; // Ignore injected events.
+        if (message == 0x200) { // WM_MOUSEMOVE
+            Point previous;
+            if (!GetCursorPos(out previous)) return false;
+            int dx = info.point.x-previous.x, dy = info.point.y-previous.y;
+            if (active == null) {
+                if (GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 || GetAsyncKeyState(4) < 0 ||
+                    !Enter(info.point, dx, dy)) return false;
+                // Suppressed moves are relative to the stationary Windows cursor.
+                // Park it away from clipping at the edge in either direction.
+                if (!SetCursorPos((source.left+source.right)/2, (source.top+source.bottom)/2)) {
+                    active = null;
+                    return false;
+                }
+            } else if (!Move(dx, dy)) { Leave(); return true; }
+            Emit(active.id, Position());
+            return true;
+        }
+        if (active == null) return false;
+        if (message == 0x20A || message == 0x20E) {
+            int delta = (int)info.data >> 16;
+            Emit(active.id, message == 0x20A ? "scroll 0 " + delta : "scroll " + delta + " 0");
+            return true;
+        }
+        int button = (message-0x201)/3;
+        if (message < 0x201 || button > 2 || (message-0x201)%3 > 1) return false;
+        Emit(active.id, "button " + button + ((message-0x201)%3 == 0 ? " 1" : " 0"));
+        return true;
+    }
+    static IntPtr Handle(int code, IntPtr message, IntPtr data) {
+        if (code >= 0 && Capture(message.ToInt32(), (MouseInfo)Marshal.PtrToStructure(data, typeof(MouseInfo))))
+            return new IntPtr(1);
+        return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+    static void RefreshMonitors() {
+        monitors.Clear();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero,
+            delegate(IntPtr monitor, IntPtr dc, ref Rect bounds, IntPtr data) { monitors.Add(bounds); return true; }, IntPtr.Zero);
+    }
+    public static void Run() {
+        SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per-monitor DPI aware v2.
+        RefreshMonitors();
+        IntPtr hook = SetWindowsHookEx(14, callback, GetModuleHandle(null), 0);
+        if (hook == IntPtr.Zero) throw new Exception("Cannot capture the Windows mouse.");
+        UIntPtr timer = SetTimer(IntPtr.Zero, UIntPtr.Zero, 16, IntPtr.Zero);
+        IntPtr msg = Marshal.AllocHGlobal(64);
+        try {
+            if (timer == UIntPtr.Zero) throw new Exception("Cannot start the Windows mouse timer.");
+            ThreadPool.QueueUserWorkItem(delegate {
+                try {
+                    string line;
+                    while ((line = Console.ReadLine()) != null) commands.Enqueue(line);
+                } finally { stopping = true; }
+            });
+            ThreadPool.QueueUserWorkItem(delegate {
+                try { foreach (string line in output.GetConsumingEnumerable()) Console.WriteLine(line); }
+                catch (System.IO.IOException) { stopping = true; }
+            });
+            int ticks = 0;
+            while (!stopping && GetMessage(msg, IntPtr.Zero, 0, 0) > 0) {
+                string line;
+                while (commands.TryDequeue(out line)) Configure(line);
+                if (active != null && GetAsyncKeyState(27) < 0) Leave();
+                if (++ticks % 60 == 0) RefreshMonitors();
+            }
+        } finally {
+            UnhookWindowsHookEx(hook);
+            KillTimer(IntPtr.Zero, timer);
+            Marshal.FreeHGlobal(msg);
+            Leave();
+            output.CompleteAdding();
+        }
+    }
+
+    public static void Test() {
+        monitors.Add(new Rect(-1920,-100,0,980));
+        monitors.Add(new Rect(0,0,1920,1080));
+        monitors.Add(new Rect(1920,0,3840,1080));
+        Configure("add 1 left left 1921 1081");
+        Configure("add 2 right right 1921 1081");
+        Configure("add 3 top top 1921 1081");
+        Configure("add 4 bottom bottom 1921 1081");
+        if (Enter(new Point(0,500),-1,0) || Enter(new Point(1919,500),1,0) ||
+            Enter(new Point(-1,500),1,0) || Enter(new Point(1920,500),-1,0)) throw new Exception("Internal seam");
+        if (!Enter(new Point(-1920,440),-1,0) || Position() != "move 1917 540" ||
+            !Move(-20,10) || Position() != "move 1897 550" || Move(24,0) || Restore().x != -1908)
+            throw new Exception("Left crossing and return");
+        if (!Enter(new Point(3839,540),1,0) || Position() != "move 3 540" ||
+            !Enter(new Point(960,0),0,-1) || Position() != "move 960 1077" ||
+            !Enter(new Point(960,1079),0,1) || Position() != "move 960 3") throw new Exception("Outside edges");
+        Configure("add 5 left left2 1921 1081");
+        if (!Enter(new Point(-1920,710),-1,0) || active.id != "5" || Position() != "move 1917 540")
+            throw new Exception("Shared edge");
+        // Three stacked displays, with the upper one offset to the left.
+        monitors.Clear();
+        monitors.Add(new Rect(-320,-1440,2240,0));
+        monitors.Add(new Rect(0,0,1920,1080));
+        monitors.Add(new Rect(0,1080,1920,2160));
+        if (Enter(new Point(960,0),0,-1) || Enter(new Point(960,-1),0,1) ||
+            Enter(new Point(960,1079),0,1) || Enter(new Point(960,1080),0,-1))
+            throw new Exception("Vertical seam");
+        if (Enter(new Point(960,-1440),0,1) || !Enter(new Point(960,-1440),0,-1) ||
+            Position() != "move 960 1077" || !Move(120,-10) || Position() != "move 1080 1067" ||
+            !Move(0,13) || Move(0,1) || Restore().y != -1428 || Restore().x != 1119)
+            throw new Exception("Top crossing and return");
+        if (Enter(new Point(960,2159),0,-1) || !Enter(new Point(960,2159),0,1) ||
+            Position() != "move 960 3" || !Move(-120,10) || Position() != "move 840 13" ||
+            !Move(0,-13) || Move(0,-1) || Restore().y != 2148 || Restore().x != 839)
+            throw new Exception("Bottom crossing and return");
+        if (!Enter(new Point(960,-1450),0,-25) || Position() != "move 960 1077" ||
+            !Enter(new Point(960,2170),0,25) || Position() != "move 960 3")
+            throw new Exception("Fast vertical crossings");
+        Configure("add 6 top top2 1921 1081");
+        if (!Enter(new Point(1600,-1440),0,-1) || active.id != "6" || Position() != "move 960 1077")
+            throw new Exception("Shared top edge");
+        Console.WriteLine("PASS: Windows three-monitor edges, shared routing and return (simulated)");
+    }
+}
 '@
-[DesktopInput]::Run([bool]$SelfTest)
+if ($SelfTest) {
+    [DesktopInput]::Run($true)
+    [MouseSender]::Test()
+} elseif ($SendMouse) {
+    [MouseSender]::Run()
+} else {
+    [DesktopInput]::Run($false)
+}

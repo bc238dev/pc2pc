@@ -11,7 +11,7 @@ export function parseKey(value: string) {
   return Buffer.from(value, "hex")
 }
 
-type ControlRole = "send" | "receive"
+export type ControlRole = "send" | "receive" | "send-mouse" | "receive-mouse"
 
 // A fresh salt per endpoint produces independent directional keys per connection.
 // AEAD sequence numbers reject reordering/replays; the role byte blocks reflection.

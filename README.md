@@ -17,12 +17,12 @@ If `wl-paste --list-types` fails or hangs at startup on Wayland, pc2pc tries `xc
 Run `pc2pc` on the server. On each client, use the server’s displayed IP and a unique position relative to the server. For example, run one command per client.
 
 ```sh
-pc2pc connect 192.168.1.20                 # left
-pc2pc connect 192.168.1.20 --side right
-pc2pc connect 192.168.1.20 --side left2
+pc2pc connect <your-IP>                 # left
+pc2pc connect <your-IP> --side right.   # right
+pc2pc connect <your-IP> --side left2.   # left (2nd)
 ```
 
-Names start with `left`, `right`, `top` or `bottom`. You can append letters, digits, hyphens or underscores, up to 32 characters total. Omitting `--side` defaults to `left` unless the Mac server sets a different default with `--control`. If the name is in use, choose another. Disconnecting frees the name.
+Names start with `left`, `right`, `top` or `bottom`. You can append letters, digits, hyphens or underscores, up to 32 characters total. Omitting `--side` defaults to `left` unless the server sets a different default with `--control`. If the name is in use, choose another. Disconnecting frees the name.
 
 Enter the same passphrase (5–12 characters) on all computers. After **Paired**, copy and paste normally. The pairing key is saved for next time. Use `--reset` on each computer to change it.
 
@@ -30,7 +30,13 @@ Enter the same passphrase (5–12 characters) on all computers. After **Paired**
 
 ## Mouse and keyboard
 
-A Mac server routes input to the client at the edge you cross. Clients sharing an edge split it into equal sections in name order, from top to bottom or left to right. For example, with `left` and `left2`, the upper half leads to `left` and the lower half to `left2`. Clipboard-only clients do not take up screen space.
+A **Windows server** shares its mouse with a paired **Mac client** by default. On the Mac, run `pc2pc connect <PC-IP> --side top` if the Mac is above the PC, or use `bottom`, `left` (default) or `right`. Allow the terminal or `pc2pc-control` under **System Settings → Privacy & Security → Accessibility** and reconnect if prompted.
+
+Move past the outside edge of the PC displays to enter the Mac’s main screen. You can still cross between PC monitors normally. Move back across the same boundary or press **Esc** on the PC to return. Clicks, dragging and scrolling follow the mouse. The PC keyboard stays local. Use `--clipboard-only` on either computer to disable control.
+
+A **Mac server** routes mouse and keyboard input to Windows or opted-in Linux clients.
+
+On either server, clients sharing an edge split it into equal sections in name order, from top to bottom or left to right. For example, with `left` and `left2`, the upper half leads to `left` and the lower half to `left2`. Clipboard-only clients do not take up screen space.
 
 While controlling Windows or Linux from a Mac, **Command** acts as **Ctrl** for all shortcuts, including Cmd+Z for undo and Cmd+C for copy. It no longer sends the Windows or Super key. Press Esc to return to the Mac.
 

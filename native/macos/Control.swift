@@ -165,6 +165,86 @@ final class Controller {
     }
 }
 
+final class MouseReceiver {
+    let bounds: CGRect
+    var point: CGPoint
+    var held = Set<Int>()
+    var lastClick: (button: Int, point: CGPoint, time: TimeInterval)?
+    var clicks = 0
+    let post: (CGEvent) -> Void
+
+    init(_ bounds: CGRect, post: @escaping (CGEvent) -> Void) {
+        self.bounds = bounds
+        self.point = bounds.origin
+        self.post = post
+    }
+
+    func mouse(_ type: CGEventType, _ button: Int) {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
+                                  mouseButton: [.left, .right, .center][button]) else { return }
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        post(event)
+    }
+
+    func button(_ index: Int, _ down: Bool) {
+        if down {
+            guard held.insert(index).inserted else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = lastClick, last.button == index, now - last.time <= NSEvent.doubleClickInterval,
+               abs(point.x - last.point.x) <= 4, abs(point.y - last.point.y) <= 4 {
+                clicks += 1
+            } else { clicks = 1 }
+            lastClick = (index, point, now)
+            mouse([.leftMouseDown, .rightMouseDown, .otherMouseDown][index], index)
+        } else if held.remove(index) != nil {
+            mouse([.leftMouseUp, .rightMouseUp, .otherMouseUp][index], index)
+        }
+    }
+
+    func release() {
+        for index in held { button(index, false) }
+        lastClick = nil
+    }
+
+    func apply(_ line: String) {
+        if line == "release" { release(); return }
+        let args = line.split(separator: " ")
+        guard args.count == 3, let a = Int(args[1]), let b = Int(args[2]) else { return }
+        switch args[0] {
+        case "move" where (0..<Int(bounds.width)).contains(a) && (0..<Int(bounds.height)).contains(b):
+            point = CGPoint(x: bounds.minX + CGFloat(a), y: bounds.minY + CGFloat(b))
+            if let index = held.min() {
+                mouse([.leftMouseDragged, .rightMouseDragged, .otherMouseDragged][index], index)
+            } else { mouse(.mouseMoved, 0) }
+        case "button" where (0...2).contains(a) && (0...1).contains(b):
+            button(a, b == 1)
+        case "scroll":
+            // Windows wheel deltas are in units of 120 per notch, positive X to the right.
+            if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                   wheel1: Int32(b / 3), wheel2: Int32(-a / 3), wheel3: 0) {
+                event.location = point
+                post(event)
+            }
+        default: break
+        }
+    }
+}
+
+if CommandLine.arguments.dropFirst().first == "--receive-mouse" {
+    if #available(macOS 10.15, *), !CGPreflightPostEventAccess(), !CGRequestPostEventAccess() {
+        fputs("Clipboard only. Allow your terminal or pc2pc-control in System Settings > Privacy & Security > Accessibility, then reconnect.\n", stderr)
+        while readLine() != nil {}
+        exit(0)
+    }
+    let bounds = CGDisplayBounds(CGMainDisplayID())
+    let receiver = MouseReceiver(bounds) { $0.post(tap: .cghidEventTap) }
+    print("screen \(Int(bounds.width)) \(Int(bounds.height))")
+    fflush(stdout)
+    while let line = readLine() { receiver.apply(line) }
+    receiver.release()
+    exit(0)
+}
+
 if CommandLine.arguments.dropFirst().first == "--self-test" {
     let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
     for (edge, x, y, dx, dy, start) in [
@@ -193,6 +273,18 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
     precondition(layout.target(CGPoint(x: 400, y: 0), bounds, 0, -1)?.id == 3)
     layout.configure("remove 1")
     precondition(layout.target(CGPoint(x: 0, y: 150), bounds, -1, 0)?.id == 2)
+    var posted = [CGEvent]()
+    let receiver = MouseReceiver(bounds) { posted.append($0) }
+    for command in ["move 799 300", "button 0 1", "move 500 200", "button 0 0", "scroll 0 120",
+                    "button 1 1", "release", "move 800 0", "key 65 1"] {
+        receiver.apply(command)
+    }
+    receiver.release()
+    precondition(posted.map { $0.type } == [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
+                                             .scrollWheel, .rightMouseDown, .rightMouseUp])
+    precondition(posted[0].location == CGPoint(x: 799, y: 300))
+    precondition(posted[6].location == CGPoint(x: 500, y: 200))
+    print("PASS: Mac mouse receive, drag, scroll and release")
     print("PASS: all four screen edges and shared edge routing")
     exit(0)
 }

@@ -1,25 +1,31 @@
 import { spawn } from "node:child_process"
 import { createInterface } from "node:readline"
 import { nativeCommand } from "./native.ts"
-import type { SecureChannel } from "./secure-channel.ts"
+import type { ControlRole, SecureChannel } from "./secure-channel.ts"
 import { opposite, sideEdge } from "./sides.ts"
 
 export function controlMode(
   mode: string,
   options: { control?: string; "allow-control"?: boolean; "clipboard-only"?: boolean },
   platform = process.platform,
-): { role?: "send" | "receive"; edge?: string } {
+): { role?: ControlRole; edge?: string } {
   let edge = options.control
   let allow = options["allow-control"]
   if (options["clipboard-only"]) {
     if (edge !== undefined || allow) throw new Error("Remove control flags when using --clipboard-only.")
     return {}
   }
+  if (platform === "win32" && mode === "listen" && !allow) {
+    edge ??= "left"
+    if (!opposite.has(edge)) throw new Error("Use --control left|right|top|bottom.")
+    return { role: "send-mouse", edge }
+  }
+  if (platform === "darwin" && mode === "connect" && edge === undefined) return { role: "receive-mouse" }
   if (platform === "darwin" && mode === "listen") edge ??= "left"
   if (platform === "win32" && mode === "connect") allow = true
   if (edge !== undefined) {
     if (platform !== "darwin" || allow || !opposite.has(edge))
-      throw new Error("Use --control left|right|top|bottom on the Mac only.")
+      throw new Error("Use --control left|right|top|bottom on a Mac or Windows server without --allow-control.")
     return { role: "send", edge }
   }
   if (allow) {
@@ -27,6 +33,13 @@ export function controlMode(
     return { role: "receive" }
   }
   return {}
+}
+
+export function compatibleControl(role: ControlRole, peer: unknown) {
+  let peers: Record<ControlRole, ControlRole> = {
+    send: "receive", receive: "send", "send-mouse": "receive-mouse", "receive-mouse": "send-mouse",
+  }
+  return peer === peers[role]
 }
 
 // Only forward a single numeric command to the input helper. Never forward peer
@@ -61,9 +74,9 @@ function launch([program, ...args]: Command, line: (event: string) => void, fail
   return child
 }
 
-// A single event tap owns the cursor. Route by a fresh ID so buffered input
+// A single native helper owns the cursor. Route by a fresh ID so buffered input
 // from a disconnected screen can never reach a replacement with the same name.
-export class MacInput {
+export class InputRouter {
   private helper?: ReturnType<typeof launch>
   private nextId = 0
   private screens = new Map<number, { channel: SecureChannel; send: (event: string) => void }>()
@@ -99,19 +112,22 @@ export class MacInput {
 export function startControl(
   channel: SecureChannel,
   edge?: string,
-  options: { command?: Command; mac?: MacInput; log?: (message: string) => void } = {},
+  options: { command?: Command; router?: InputRouter; log?: (message: string) => void } = {},
 ) {
-  let { command = nativeCommand(process.platform, true), mac = new MacInput(), log = console.log } = options
+  let { command = nativeCommand(process.platform, true), router = new InputRouter(), log = console.log } = options
+  let mouseOnly = channel.control === "send-mouse" || channel.control === "receive-mouse"
+  if (!options.command && mouseOnly) command.push(edge ? "-SendMouse" : "--receive-mouse")
   let registered = false
   let helper: ReturnType<typeof spawn> | undefined
   let closed = false
   let onReceiver = false
   let receiverIsClient = edge ? !channel.isClient : channel.isClient
-  // The configured edge is relative to the Mac, which can itself be the client.
+  // The configured edge is relative to the sender, which can itself be the client.
   let clientSide = edge ? channel.side ?? (channel.isClient ? opposite.get(edge) : edge) : undefined
   function logReady(side: string) {
-    let macEdge = receiverIsClient ? sideEdge(side) : opposite.get(sideEdge(side)!)
-    log(`Control enabled. Client (${side}). Move past the Mac's ${macEdge} edge. Press Esc on the Mac to return.`)
+    let senderEdge = receiverIsClient ? sideEdge(side) : opposite.get(sideEdge(side)!)
+    let sender = mouseOnly ? "PC" : "Mac"
+    log(`Control enabled. Client (${side}). Move past the ${sender}'s ${senderEdge} edge. Press Esc on the ${sender} to return.`)
   }
   function logCrossing(event: string, side?: unknown) {
     if (!onReceiver && event.startsWith("move ")) onReceiver = true
@@ -123,10 +139,11 @@ export function startControl(
     return location
   }
   let lastPing = Date.now()
-  let forward = macShortcuts((event) => {
+  function send(event: string) {
     let side = edge ? logCrossing(event, clientSide) : undefined
     channel.send({ type: "control", event, clientSide: side })
-  })
+  }
+  let forward = mouseOnly ? send : macShortcuts(send)
   let heartbeat = setInterval(() => {
     if (channel.socket.destroyed) return
     if (Date.now() - lastPing > 10000) return channel.fail(new Error("Remote control timed out."), true)
@@ -159,9 +176,9 @@ export function startControl(
     if (typeof event === "string" && event.length <= 32) {
       if (edge && !registered && /^screen [1-9]\d{0,4} [1-9]\d{0,4}$/.test(event)) {
         registered = true
-        return mac.add(command, channel, edge, event.slice(7), onInput)
+        return router.add(command, channel, edge, event.slice(7), onInput)
       }
-      if (!edge && helper && validInput(event)) {
+      if (!edge && helper && validInput(event) && !(mouseOnly && event.startsWith("key "))) {
         if (helper.stdin!.writableLength > 65536) throw new Error("Remote input helper is unresponsive.")
         helper.stdin!.write(event + "\n")
         logCrossing(event, clientSide ?? side)
@@ -174,6 +191,7 @@ export function startControl(
     helper = launch(command, onInput, (error) => {
       if (!closed) channel.fail(error)
     })
-    log("Allowing the paired Mac to control this desktop. Press Ctrl+C here to stop.")
+    if (mouseOnly) log("Allowing the paired PC to control this mouse. Press Ctrl+C here to stop.")
+    else log("Allowing the paired Mac to control this desktop. Press Ctrl+C here to stop.")
   }
 }
