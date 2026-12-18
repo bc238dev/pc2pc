@@ -1,0 +1,297 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import net from "node:net"
+import { once } from "node:events"
+import { randomBytes } from "node:crypto"
+import { SecureChannel, parseKey } from "../src/secure-channel.ts"
+import { Receiver, prepareFiles, prepareContent, sendBundle, safeRelative } from "../src/transfer.ts"
+import { ClipboardSession } from "../src/session.ts"
+
+function temporary(t) {
+  let root = fs.mkdtempSync(path.join(os.tmpdir(), "pc2pc-bridge-test-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  return root
+}
+async function pair(t, otherKey) {
+  let key = randomBytes(32)
+  let server = net.createServer()
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  let accepted = once(server, "connection")
+  let socket = net.connect(server.address().port, "127.0.0.1")
+  let [remote] = await accepted
+  let a = new SecureChannel(socket, key, true)
+  let b = new SecureChannel(remote, otherKey ?? key, false)
+  t.after(() => {
+    a.close()
+    b.close()
+    server.close()
+  })
+  return { a, b }
+}
+async function until(condition) {
+  let deadline = Date.now() + 4000
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for clipboard synchronization")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+class FakeClipboard {
+  constructor() {
+    this.revision = 1
+    this.content = { kind: "text", text: "private initial clipboard" }
+    this.writes = 0
+  }
+  async read() {
+    return { ...this.content, revision: String(this.revision) }
+  }
+  async write(content) {
+    this.content = content
+    this.revision++
+    this.writes++
+    return { revision: String(this.revision) }
+  }
+  copy(content) {
+    this.content = content
+    this.revision++
+  }
+}
+
+test("authenticated encrypted messages travel in both directions", async (t) => {
+  let { a, b } = await pair(t)
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let received = once(b, "message")
+  a.send({ type: "sample", text: "Hello 🌍" })
+  assert.deepEqual((await received)[0], { type: "sample", text: "Hello 🌍" })
+  let reverse = once(a, "message")
+  b.send({ type: "reply" })
+  assert.equal((await reverse)[0].type, "reply")
+})
+test("incorrect pairing key cannot authenticate", async (t) => {
+  let { a, b } = await pair(t, randomBytes(32))
+  let ready = false
+  a.on("ready", () => {
+    ready = true
+  })
+  b.on("ready", () => {
+    ready = true
+  })
+  await Promise.race([once(a, "fault"), once(b, "fault")])
+  assert.equal(ready, false)
+})
+test("tampered ciphertext is rejected", async (t) => {
+  let { a, b } = await pair(t)
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let failure = once(b, "fault")
+  let frame = Buffer.alloc(36)
+  frame.writeUInt32BE(32)
+  a.socket.write(frame)
+  await failure
+  assert.equal(b.socket.destroyed, true)
+})
+test("replayed encrypted frames are rejected", async (t) => {
+  let { a, b } = await pair(t)
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let original = a.socket.write.bind(a.socket)
+  let captured
+  a.socket.write = (data) => {
+    captured = Buffer.from(data)
+    return original(data)
+  }
+  let received = once(b, "message")
+  a.send({ type: "sample" })
+  await received
+  let failure = once(b, "fault")
+  original(captured)
+  await failure
+})
+test("pairing key validation", () => {
+  assert.throws(() => parseKey("password"))
+  assert.equal(parseKey("a".repeat(64)).length, 32)
+})
+test("portable path policy rejects traversal and Windows reserved names", () => {
+  for (let name of ["../escape", "/absolute", "a/../../b", "a\\b", "CON.txt", "a:", "a.", "a//b", "a\0b"])
+    assert.throws(() => safeRelative(name), name)
+  assert.deepEqual(safeRelative("Photos/夏.png"), ["Photos", "夏.png"])
+})
+test("file manifest preserves empty directories and rejects symlinks", (t) => {
+  let root = temporary(t)
+  fs.mkdirSync(path.join(root, "folder/empty"), { recursive: true })
+  fs.writeFileSync(path.join(root, "folder/file.txt"), "hello")
+  assert.equal(prepareFiles([path.join(root, "folder")]).entries.length, 3)
+  fs.symlinkSync(path.join(root, "folder/file.txt"), path.join(root, "link"))
+  assert.throws(() => prepareFiles([path.join(root, "link")]), /symlink/)
+  assert.throws(() => prepareFiles([path.join(root, "folder")], 2), /limit/)
+})
+test("files stream intact including multi-chunk data and empty directories", async (t) => {
+  let root = temporary(t),
+    source = path.join(root, "source")
+  fs.mkdirSync(path.join(source, "empty"), { recursive: true })
+  let bytes = randomBytes(700000)
+  fs.writeFileSync(path.join(source, "bytes.bin"), bytes)
+  fs.writeFileSync(path.join(source, "zero"), "")
+  let receiver = new Receiver(path.join(root, "received"))
+  let result
+  await sendBundle(
+    {
+      sendAsync: async (message) => {
+        result = receiver.handle(message) ?? result
+      },
+    },
+    prepareFiles([source]),
+  )
+  assert.deepEqual(fs.readFileSync(path.join(result.content.paths[0], "bytes.bin")), bytes)
+  assert.equal(fs.statSync(path.join(result.content.paths[0], "empty")).isDirectory(), true)
+})
+test("text and image payloads round-trip without file reference leakage", async (t) => {
+  let receiver = new Receiver(temporary(t))
+  for (let snapshot of [
+    { kind: "text", text: "Hello\n世界" },
+    { kind: "image", data: randomBytes(900000).toString("base64") },
+  ]) {
+    let result
+    await sendBundle(
+      {
+        sendAsync: async (message) => {
+          result = receiver.handle(message) ?? result
+        },
+      },
+      prepareContent(snapshot),
+    )
+    let { paths, ...content } = result.content
+    assert.deepEqual(content, snapshot)
+    if (snapshot.kind === "image") {
+      assert.match(path.basename(paths[0]), /^(mac|pc)-screenshot-.*\.png$/)
+      assert.deepEqual(fs.readFileSync(paths[0]), Buffer.from(snapshot.data, "base64"))
+    }
+  }
+})
+test("receiver rejects malicious manifests before writing", (t) => {
+  let receiver = new Receiver(temporary(t), 100)
+  let offer = (entries) => receiver.handle({ type: "offer", id: "a".repeat(36), kind: "files", entries })
+  assert.throws(() => offer([{ path: "../escape", kind: "file", size: 1 }]))
+  assert.throws(() => offer([{ path: "big", kind: "file", size: 101 }]))
+  assert.throws(() => offer([{ path: "a/file", kind: "file", size: 1 }]))
+  assert.throws(() =>
+    offer([
+      { path: "a", kind: "file", size: 0 },
+      { path: "A", kind: "file", size: 0 },
+    ]),
+  )
+})
+test("incomplete or corrupt transfers never commit and abort removes partials", (t) => {
+  let root = temporary(t),
+    receiver = new Receiver(root),
+    id = "a".repeat(36)
+  receiver.handle({ type: "offer", id, kind: "files", entries: [{ path: "file", kind: "file", size: 3 }] })
+  assert.throws(() => receiver.handle({ type: "commit", id }), /Incomplete/)
+  receiver.handle({ type: "chunk", id, index: 0, offset: 0, data: Buffer.from("abc").toString("base64") })
+  assert.throws(() => receiver.handle({ type: "file-end", id, index: 0, sha256: "wrong" }), /integrity/)
+  receiver.abort()
+  assert.deepEqual(fs.readdirSync(root), [])
+})
+test("two real TCP sessions synchronize new copies without echoing or publishing old clipboard", async (t) => {
+  let { a, b } = await pair(t)
+  let left = new FakeClipboard(),
+    right = new FakeClipboard()
+  let root = temporary(t)
+  let sa = new ClipboardSession(a, left, { cache: path.join(root, "a"), log() {} })
+  let sb = new ClipboardSession(b, right, { cache: path.join(root, "b"), log() {} })
+  t.after(() => {
+    sa.close()
+    sb.close()
+  })
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  await until(() => sa.revision && sb.revision)
+  assert.equal(left.writes + right.writes, 0)
+  left.copy({ kind: "text", text: "Across the wire" })
+  await until(() => right.content.text === "Across the wire")
+  await new Promise((resolve) => setTimeout(resolve, 650))
+  assert.equal(left.writes, 0)
+  assert.equal(right.writes, 1)
+  right.copy({ kind: "text", text: "Return trip" })
+  await until(() => left.content.text === "Return trip")
+  assert.equal(left.writes, 1)
+})
+
+test("a new local copy during receipt is preserved", async (t) => {
+  let root = temporary(t),
+    clipboard = new FakeClipboard()
+  let channel = new (await import("node:events")).EventEmitter()
+  let messages = []
+  channel.send = (message) => messages.push(message)
+  let session = new ClipboardSession(channel, clipboard, { cache: root, log() {} })
+  t.after(() => session.close())
+  let bundle = prepareContent({ kind: "text", text: "remote text" })
+  await sendBundle(
+    {
+      sendAsync: async (message) => {
+        await session.receive(message)
+        if (message.type === "offer") clipboard.copy({ kind: "text", text: "new local text" })
+      },
+    },
+    bundle,
+  )
+  assert.equal(clipboard.content.text, "new local text")
+  assert.equal(clipboard.writes, 0)
+  assert.equal(messages[0].accepted, false)
+  assert.deepEqual(fs.readdirSync(root), [])
+})
+test("disconnect removes an incomplete receive", async (t) => {
+  let root = temporary(t),
+    clipboard = new FakeClipboard()
+  let channel = new (await import("node:events")).EventEmitter()
+  let session = new ClipboardSession(channel, clipboard, { cache: root, log() {} })
+  await session.receive({
+    type: "offer",
+    id: "a".repeat(36),
+    kind: "files",
+    entries: [{ path: "file", kind: "file", size: 100 }],
+  })
+  assert.equal(fs.readdirSync(root).length, 1)
+  session.close()
+  assert.deepEqual(fs.readdirSync(root), [])
+  assert.equal(clipboard.writes, 0)
+})
+
+test("disconnect reports local shutdown separately from peer closure", async (t) => {
+  let { a, b } = await pair(t)
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let localClosed = once(a, "close"),
+    peerClosed = once(b, "close")
+  a.close("Local SIGINT (Ctrl+C).")
+  assert.equal((await localClosed)[0], "Local SIGINT (Ctrl+C).")
+  assert.match((await peerClosed)[0], /Peer closed/)
+})
+test("disconnect retains local protocol failure reason", async (t) => {
+  let { a, b } = await pair(t)
+  a.on("fault", () => {})
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let closed = once(a, "close")
+  a.fail(new Error("diagnostic test failure"))
+  assert.equal((await closed)[0], "Local connection failure: diagnostic test failure")
+})
+
+test("a burst of small files fits through one TCP session", async (t) => {
+  let { a, b } = await pair(t)
+  let root = temporary(t),
+    clipboard = new FakeClipboard()
+  let source = path.join(root, "many")
+  fs.mkdirSync(source)
+  for (let i = 0; i < 100; i++) fs.writeFileSync(path.join(source, String(i)), String(i))
+  let session = new ClipboardSession(b, clipboard, { cache: path.join(root, "received"), log() {} })
+  t.after(() => session.close())
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  await sendBundle(a, prepareFiles([source]))
+  await until(() => clipboard.writes === 1)
+  let [directory] = clipboard.content.paths
+  assert.equal(fs.readdirSync(directory).length, 100)
+  assert.equal(fs.readFileSync(path.join(directory, "99"), "utf8"), "99")
+})
+
+test("custom selection limit also applies to text and images", () => {
+  assert.throws(() => prepareContent({ kind: "text", text: "猫" }, 2), /limit/)
+  assert.throws(() => prepareContent({ kind: "image", data: "YWJj" }, 2), /limit/)
+})
