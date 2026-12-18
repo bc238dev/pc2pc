@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process"
+import { execFile, spawn, type ExecException } from "node:child_process"
 import { createHash } from "node:crypto"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { promisify } from "node:util"
@@ -36,41 +36,62 @@ export function encode(content: Content, wayland: boolean) {
 
 export class LinuxClipboard implements Clipboard {
   private wayland = Boolean(process.env.WAYLAND_DISPLAY)
-  private reader = this.wayland ? "wl-paste" : "xclip"
-  private writer = this.wayland ? "wl-copy" : "xclip"
+  private canFallback = this.wayland && Boolean(process.env.DISPLAY)
   private published?: string
 
-  private async fetch(type?: string) {
-    let args = this.wayland
+  private async fetch(wayland: boolean, type?: string) {
+    let reader = wayland ? "wl-paste" : "xclip"
+    let args = wayland
       ? type
         ? ["--no-newline", "--type", type]
         : ["--list-types"]
       : ["-selection", "clipboard", "-out", "-target", type ?? "TARGETS"]
     try {
-      let { stdout } = await execute(this.reader, args, {
+      let { stdout } = await execute(reader, args, {
         encoding: "buffer",
         maxBuffer: 32 * 1024 * 1024,
         timeout: 5000,
       })
       return stdout
     } catch (error) {
-      let failure = error as NodeJS.ErrnoException & { stderr?: Buffer }
+      let failure = error as ExecException
       if (failure.code === "ENOENT")
-        throw new Error(`Install ${this.wayland ? "wl-clipboard" : "xclip"} to use the Linux clipboard.`)
+        throw new Error(`Install ${wayland ? "wl-clipboard" : "xclip"} to use the Linux clipboard.`)
+      let detail = failure.stderr?.toString().trim()
       if (
         !type &&
-        /nothing is copied|no selection|target TARGETS not available/i.test(String(failure.stderr))
+        /nothing is copied|no selection|target TARGETS not available/i.test(detail ?? "")
       )
         return Buffer.alloc(0)
-      throw error
+      if (typeof failure.code === "string") throw error
+      if (!detail && failure.killed) detail = "timed out after 5 seconds"
+      if (!detail) detail = failure.signal ?? `exit code ${failure.code}`
+      throw new Error(`${reader} ${args.join(" ")} failed (${detail})`, { cause: error })
+    }
+  }
+
+  private async listTypes() {
+    // Keep the same clipboard for the session so a backend change cannot look like a new copy.
+    if (!this.canFallback) return this.fetch(this.wayland)
+    this.canFallback = false
+    try {
+      return await this.fetch(true)
+    } catch (error) {
+      let reason = (error as Error).message
+      let types = await this.fetch(false).catch((fallback: Error) => {
+        throw new Error(`${reason}. X11 fallback failed. ${fallback.message}`)
+      })
+      this.wayland = false
+      console.warn(`${reason}. Using xclip for this session.`)
+      return types
     }
   }
 
   async read(since?: string): Promise<Snapshot> {
-    let types = (await this.fetch()).toString().split(/\r?\n/)
+    let types = (await this.listTypes()).toString().split(/\r?\n/)
     let type = [files, image, utf8, "UTF8_STRING", "text/plain"].find((t) => types.includes(t))
     if (!type) return { kind: "empty", revision: "empty" }
-    let data = await this.fetch(type)
+    let data = await this.fetch(this.wayland, type)
     let id = revision(type, data)
     if (id === since) return { kind: "unchanged", revision: id }
     if (this.published !== id) this.published = undefined
@@ -78,19 +99,20 @@ export class LinuxClipboard implements Clipboard {
   }
 
   async write(content: Publication): Promise<Published> {
-    let { type, data } = encode(content, this.wayland)
     let current = await this.read()
     if (content.expectedRevision !== undefined && current.revision !== content.expectedRevision) {
       return { skipped: true, revision: current.revision }
     }
+    let { type, data } = encode(content, this.wayland)
+    let writer = this.wayland ? "wl-copy" : "xclip"
     let args = this.wayland ? ["--type", type] : ["-selection", "clipboard", "-in", "-target", type]
     // Both tools fork a clipboard owner. Do not wait for its inherited output pipes.
     await new Promise<void>((resolve, reject) => {
-      let child = spawn(this.writer, args, { stdio: ["pipe", "ignore", "ignore"], timeout: 5000 })
+      let child = spawn(writer, args, { stdio: ["pipe", "ignore", "ignore"], timeout: 5000 })
       child.on("error", reject)
       child.stdin.on("error", reject)
       child.on("exit", (code) =>
-        code === 0 ? resolve() : reject(new Error(`${this.writer} failed (${code})`)),
+        code === 0 ? resolve() : reject(new Error(`${writer} failed (${code})`)),
       )
       child.stdin.end(data)
     })

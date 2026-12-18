@@ -10,6 +10,8 @@ Use Node.js 26.15.1+ (`nvm use` if installed) and run `npm link` in this folder 
 - **Windows** — Use Windows PowerShell 5.1.
 - **Linux** — Install `wl-clipboard` (Wayland) or `xclip` (X11). For saved pairing, install `secret-tool` and enable a desktop keyring.
 
+If `wl-paste --list-types` fails or hangs at startup on Wayland, pc2pc tries `xclip` when `DISPLAY` is set. Install `xclip` alongside `wl-clipboard` to enable this fallback. Run pc2pc from a terminal in your desktop session.
+
 ## Connect
 
 Run `pc2pc` on the server. On each client, use the server’s displayed IP and a unique position relative to the server. For example, run one command per client.
