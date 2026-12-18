@@ -137,6 +137,8 @@ public static class MouseSender {
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window, int id);
     [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int type, Hook callback, IntPtr module, uint thread);
     [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
@@ -147,6 +149,7 @@ public static class MouseSender {
 
     class Screen {
         public string id, edge, name;
+        public bool paste;
         public int width, height;
         public bool horizontal { get { return edge == "left" || edge == "right"; } }
         public bool forward { get { return edge == "right" || edge == "bottom"; } }
@@ -156,6 +159,7 @@ public static class MouseSender {
     static List<Screen> screens = new List<Screen>();
     static List<Rect> monitors = new List<Rect>();
     static Screen active;
+    static bool pasteRegistered;
     static Rect source;
     static int depth, offset, section, count;
     static Hook callback = Handle;
@@ -174,7 +178,7 @@ public static class MouseSender {
             screens.RemoveAll(s => s.id == args[1]);
         } else if (args[0] == "add") {
             screens.Add(new Screen { id = args[1], edge = args[2], name = args[3],
-                width = int.Parse(args[4]), height = int.Parse(args[5]) });
+                width = int.Parse(args[4]), height = int.Parse(args[5]), paste = args.Length == 7 && args[6] == "paste" });
             screens.Sort((a,b) => StringComparer.Ordinal.Compare(a.name, b.name));
             Emit(args[1], "ready");
         }
@@ -236,6 +240,10 @@ public static class MouseSender {
     }
     static void Leave() {
         if (active == null) return;
+        if (pasteRegistered) {
+            UnregisterHotKey(IntPtr.Zero, 1);
+            pasteRegistered = false;
+        }
         Point p = Restore();
         Emit(active.id, "release");
         active = null;
@@ -257,6 +265,11 @@ public static class MouseSender {
                     active = null;
                     return false;
                 }
+                // Reserve only Ctrl+V while on a Mac that supports paste.
+                if (active.paste) {
+                    pasteRegistered = RegisterHotKey(IntPtr.Zero, 1, 0x4002, 0x56); // MOD_NOREPEAT | MOD_CONTROL, V
+                    if (!pasteRegistered) Emit(active.id, "paste-unavailable");
+                }
             } else if (!Move(dx, dy)) { Leave(); return true; }
             Emit(active.id, Position());
             return true;
@@ -276,6 +289,9 @@ public static class MouseSender {
         if (code >= 0 && Capture(message.ToInt32(), (MouseInfo)Marshal.PtrToStructure(data, typeof(MouseInfo))))
             return new IntPtr(1);
         return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+    static void HandleMessage(int message) {
+        if (message == 0x0312 && pasteRegistered) Emit(active.id, "paste"); // WM_HOTKEY
     }
     static void RefreshMonitors() {
         monitors.Clear();
@@ -303,6 +319,7 @@ public static class MouseSender {
             });
             int ticks = 0;
             while (!stopping && GetMessage(msg, IntPtr.Zero, 0, 0) > 0) {
+                HandleMessage(Marshal.ReadInt32(msg, IntPtr.Size));
                 string line;
                 while (commands.TryDequeue(out line)) Configure(line);
                 if (active != null && GetAsyncKeyState(27) < 0) Leave();
@@ -355,10 +372,18 @@ public static class MouseSender {
         if (!Enter(new Point(960,-1450),0,-25) || Position() != "move 960 1077" ||
             !Enter(new Point(960,2170),0,25) || Position() != "move 960 3")
             throw new Exception("Fast vertical crossings");
-        Configure("add 6 top top2 1921 1081");
-        if (!Enter(new Point(1600,-1440),0,-1) || active.id != "6" || Position() != "move 960 1077")
+        Configure("add 6 top top2 1921 1081 paste");
+        if (!Enter(new Point(1600,-1440),0,-1) || active.id != "6" || !active.paste || Position() != "move 960 1077")
             throw new Exception("Shared top edge");
-        Console.WriteLine("PASS: Windows three-monitor edges, shared routing and return (simulated)");
+        string line;
+        while (output.TryTake(out line)) {}
+        pasteRegistered = true;
+        HandleMessage(0x0113); // WM_TIMER
+        HandleMessage(0x0312);
+        pasteRegistered = false;
+        HandleMessage(0x0312);
+        if (!output.TryTake(out line) || line != "6 paste" || output.Count != 0) throw new Exception("Paste routing");
+        Console.WriteLine("PASS: Windows three-monitor edges, shared routing, paste and return (simulated)");
     }
 }
 '@

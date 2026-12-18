@@ -87,7 +87,7 @@ test("control roles default to the server sending on supported platforms", () =>
   assert.deepEqual(controlMode("connect", { "allow-control": true }, "darwin"), { role: "receive-mouse" })
   assert.throws(() => controlMode("listen", { control: "left", "clipboard-only": true }, "darwin"))
 })
-test("Windows and Mac negotiate mouse only and respect clipboard-only mode", () => {
+test("Windows and Mac negotiate mouse control and respect clipboard-only mode", () => {
   assert.equal(compatibleControl("send-mouse", "receive-mouse"), true)
   assert.equal(compatibleControl("receive-mouse", "send-mouse"), true)
   assert.equal(compatibleControl("receive-mouse", "send"), false)
@@ -126,6 +126,43 @@ for (let [side, y] of [["top", 1077], ["bottom", 3]]) {
     assert.match((await fault)[0].message, /Invalid remote input/)
   })
 }
+
+test("PC Ctrl+V follows a fresh copy to the active Mac and stops on release", async t => {
+  let folder = temporary(t)
+  let file = path.join(folder, "input")
+  let { a, b } = await pair(t, undefined, "receive-mouse", "send-mouse", new ServerSides(), "left")
+  let pc = new FakeClipboard(), mac = new FakeClipboard()
+  let options = { cache: folder, log() {} }
+  new ClipboardHub(mac, options).attach(a)
+  let session = new ClipboardHub(pc, options).attach(b)
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let input, registration
+  let router = { add(command, channel, edge, size, send) { registration = size; input = send } }
+  startControl(b, "left", { router, log() {}, preparePaste: () => session.preparePaste() })
+  startControl(a, undefined, { log() {}, command: [process.execPath, "-e", `
+    process.stdin.on("data", chunk => require("node:fs").appendFileSync(process.argv[1], chunk))
+    console.log("screen 800 600 paste")
+  `, file] })
+  await until(() => input)
+  assert.equal(registration, "800 600 paste")
+  let pasted = []
+  a.on("control", event => { if (event === "paste") pasted.push(mac.content.text) })
+  input("move 1 1")
+  pc.copy({ kind: "text", text: "just copied" })
+  input("paste")
+  await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("paste\n"))
+  input("paste")
+  input("button 0 1")
+  input("paste")
+  input("release")
+  input("paste")
+  await until(() => fs.readFileSync(file, "utf8").endsWith("release\n"))
+  assert.deepEqual(pasted, ["just copied"])
+  assert.equal(fs.readFileSync(file, "utf8"), "move 1 1\npaste\nbutton 0 1\nrelease\n")
+  let fault = once(a, "fault")
+  b.send({ type: "control", event: "paste" })
+  assert.match((await fault)[0].message, /Invalid remote input/)
+})
 
 test("Mac Command and Control share remote Ctrl across shortcuts and releases", () => {
   let translate = (...events) => {

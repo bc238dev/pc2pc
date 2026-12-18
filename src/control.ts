@@ -112,21 +112,28 @@ export class InputRouter {
 export function startControl(
   channel: SecureChannel,
   edge?: string,
-  options: { command?: Command; router?: InputRouter; log?: (message: string) => void } = {},
+  options: {
+    command?: Command
+    router?: InputRouter
+    log?: (message: string) => void
+    preparePaste?: () => Promise<boolean>
+  } = {},
 ) {
   let { command = nativeCommand(process.platform, true), router = new InputRouter(), log = console.log } = options
-  let mouseOnly = channel.control === "send-mouse" || channel.control === "receive-mouse"
-  if (!options.command && mouseOnly) command.push(edge ? "-SendMouse" : "--receive-mouse")
+  let pcToMac = channel.control === "send-mouse" || channel.control === "receive-mouse"
+  if (!options.command && pcToMac) command.push(edge ? "-SendMouse" : "--receive-mouse")
   let registered = false
   let helper: ReturnType<typeof spawn> | undefined
   let closed = false
   let onReceiver = false
+  let pasteEnabled = false
+  let focus = 0
   let receiverIsClient = edge ? !channel.isClient : channel.isClient
   // The configured edge is relative to the sender, which can itself be the client.
   let clientSide = edge ? channel.side ?? (channel.isClient ? opposite.get(edge) : edge) : undefined
   function logReady(side: string) {
     let senderEdge = receiverIsClient ? sideEdge(side) : opposite.get(sideEdge(side)!)
-    let sender = mouseOnly ? "PC" : "Mac"
+    let sender = pcToMac ? "PC" : "Mac"
     log(`Control enabled. Client (${side}). Move past the ${sender}'s ${senderEdge} edge. Press Esc on the ${sender} to return.`)
   }
   function logCrossing(event: string, side?: unknown) {
@@ -143,7 +150,7 @@ export function startControl(
     let side = edge ? logCrossing(event, clientSide) : undefined
     channel.send({ type: "control", event, clientSide: side })
   }
-  let forward = mouseOnly ? send : macShortcuts(send)
+  let forward = pcToMac ? send : macShortcuts(send)
   let heartbeat = setInterval(() => {
     if (channel.socket.destroyed) return
     if (Date.now() - lastPing > 10000) return channel.fail(new Error("Remote control timed out."), true)
@@ -155,8 +162,29 @@ export function startControl(
     // EOF releases held buttons and keys on the receiver.
     helper?.stdin?.end()
   })
+  async function paste() {
+    // Don't paste into a different window after a slow clipboard transfer.
+    let target = focus
+    let start = Date.now()
+    let ready = options.preparePaste ? await options.preparePaste() : true
+    if (closed || channel.socket.destroyed || target !== focus) return
+    if (ready && Date.now() - start < 2000) send("paste")
+    else log("Paste skipped. Try again when the Mac clipboard is ready.")
+  }
   function onInput(event: string) {
     if (closed || channel.socket.destroyed) return
+    if (channel.control === "receive-mouse" && event.startsWith("screen ") && event.endsWith(" paste")) {
+      // Older servers require the original screen event format.
+      pasteEnabled = true
+      channel.send({ type: "control", event: event.replace(/ paste$/, ""), paste: true })
+      return
+    }
+    if (event === "paste-unavailable") return log("Windows could not reserve Ctrl+V. Use Command+V on the Mac.")
+    if (event === "release" || event.startsWith("button ")) focus++
+    if (event === "paste") {
+      if (edge && pasteEnabled && onReceiver) void paste().catch(error => log(`Paste failed: ${error.message}`))
+      return
+    }
     if (event === "ready" && edge && clientSide) {
       logReady(clientSide)
       channel.send({ type: "control", event: "ping", clientSide })
@@ -164,7 +192,7 @@ export function startControl(
     }
     forward(event)
   }
-  channel.on("control", (event: unknown, side: unknown) => {
+  channel.on("control", (event: unknown, side: unknown, supportsPaste: boolean) => {
     if (event === "ping") {
       lastPing = Date.now()
       if (!edge && !clientSide && typeof side === "string" && sideEdge(side)) {
@@ -176,9 +204,13 @@ export function startControl(
     if (typeof event === "string" && event.length <= 32) {
       if (edge && !registered && /^screen [1-9]\d{0,4} [1-9]\d{0,4}$/.test(event)) {
         registered = true
-        return router.add(command, channel, edge, event.slice(7), onInput)
+        pasteEnabled = channel.control === "send-mouse" && supportsPaste
+        return router.add(command, channel, edge, event.slice(7) + (pasteEnabled ? " paste" : ""), onInput)
       }
-      if (!edge && helper && validInput(event) && !(mouseOnly && event.startsWith("key "))) {
+      let valid = event === "paste"
+        ? pasteEnabled && onReceiver
+        : validInput(event) && !(pcToMac && event.startsWith("key "))
+      if (!edge && helper && valid) {
         if (helper.stdin!.writableLength > 65536) throw new Error("Remote input helper is unresponsive.")
         helper.stdin!.write(event + "\n")
         logCrossing(event, clientSide ?? side)
@@ -191,7 +223,7 @@ export function startControl(
     helper = launch(command, onInput, (error) => {
       if (!closed) channel.fail(error)
     })
-    if (mouseOnly) log("Allowing the paired PC to control this mouse. Press Ctrl+C here to stop.")
+    if (pcToMac) log("Allowing the paired PC to control the mouse and paste with Ctrl+V. Press Ctrl+C here to stop.")
     else log("Allowing the paired Mac to control this desktop. Press Ctrl+C here to stop.")
   }
 }

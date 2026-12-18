@@ -154,7 +154,8 @@ export class SecureChannel extends EventEmitter {
         this.socket.setTimeout(0)
         this.emit("ready", message.control)
       } else if (message.type === "control") {
-        if (!this.emit("control", message.event, message.clientSide)) throw new Error("Remote control is disabled.")
+        if (!this.emit("control", message.event, message.clientSide, message.paste === true))
+          throw new Error("Remote control is disabled.")
       } else this.emit("message", message)
     }
   }

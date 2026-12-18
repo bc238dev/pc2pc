@@ -125,7 +125,7 @@ class ClipboardSession {
   private receiver: Receiver
   private generation = 0
   closed = false
-  private sending = false
+  private sending?: Promise<boolean>
   private pending?: Bundle
   private receiveRevision?: string
 
@@ -149,10 +149,18 @@ class ClipboardSession {
     ++this.generation
     this.pending = bundle
     if (this.sending || !bundle) return
-    void this.upload()
+    this.sending = this.upload()
+  }
+  async preparePaste() {
+    // Flush a copy made since the last poll. The receiver processes the commit
+    // before reading the following paste event from the same channel.
+    await this.hub.poll()
+    let generation = this.generation
+    let sent = this.sending ? await this.sending : true
+    return sent && generation === this.generation && !this.closed
   }
   private async upload() {
-    this.sending = true
+    let sent = false
     while (this.pending && !this.closed) {
       let bundle = this.pending
       this.pending = undefined
@@ -160,11 +168,14 @@ class ClipboardSession {
       try {
         this.log(`Sending ${transferLabel(bundle)}: ${(bundle.total / 1024 / 1024).toFixed(1)} MiB`)
         await sendBundle(this.channel, bundle, () => this.closed || generation !== this.generation)
+        sent = true
       } catch (error) {
+        sent = false
         this.log(`Transfer: ${error instanceof Error ? error.message : error}`)
       }
     }
-    this.sending = false
+    this.sending = undefined
+    return sent
   }
   async receive(message: Message) {
     if (this.closed) return

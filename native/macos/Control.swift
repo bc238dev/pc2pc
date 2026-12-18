@@ -208,6 +208,15 @@ final class MouseReceiver {
 
     func apply(_ line: String) {
         if line == "release" { release(); return }
+        if line == "paste" {
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { return }
+            for event in [down, up] {
+                event.flags = .maskCommand
+                post(event)
+            }
+            return
+        }
         let args = line.split(separator: " ")
         guard args.count == 3, let a = Int(args[1]), let b = Int(args[2]) else { return }
         switch args[0] {
@@ -238,7 +247,7 @@ if CommandLine.arguments.dropFirst().first == "--receive-mouse" {
     }
     let bounds = CGDisplayBounds(CGMainDisplayID())
     let receiver = MouseReceiver(bounds) { $0.post(tap: .cghidEventTap) }
-    print("screen \(Int(bounds.width)) \(Int(bounds.height))")
+    print("screen \(Int(bounds.width)) \(Int(bounds.height)) paste")
     fflush(stdout)
     while let line = readLine() { receiver.apply(line) }
     receiver.release()
@@ -276,15 +285,18 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
     var posted = [CGEvent]()
     let receiver = MouseReceiver(bounds) { posted.append($0) }
     for command in ["move 799 300", "button 0 1", "move 500 200", "button 0 0", "scroll 0 120",
-                    "button 1 1", "release", "move 800 0", "key 65 1"] {
+                    "button 1 1", "release", "move 800 0", "key 65 1", "paste"] {
         receiver.apply(command)
     }
     receiver.release()
     precondition(posted.map { $0.type } == [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
-                                             .scrollWheel, .rightMouseDown, .rightMouseUp])
+                                             .scrollWheel, .rightMouseDown, .rightMouseUp, .keyDown, .keyUp])
+    for event in posted.suffix(2) {
+        precondition(event.flags == .maskCommand && event.getIntegerValueField(.keyboardEventKeycode) == 9)
+    }
     precondition(posted[0].location == CGPoint(x: 799, y: 300))
     precondition(posted[6].location == CGPoint(x: 500, y: 200))
-    print("PASS: Mac mouse receive, drag, scroll and release")
+    print("PASS: Mac mouse receive, drag, scroll, release and Command+V")
     print("PASS: all four screen edges and shared edge routing")
     exit(0)
 }

@@ -24,7 +24,7 @@ let help = `${pkg.name} — share clipboards, mouse and keyboard
 Enter the same passphrase (5–12 characters) on all computers once.
 New copies sync to all connected clients. Each connection needs a unique side name.
 The pairing key is saved after a successful connection.
-Windows servers share their mouse with Mac clients. Mac servers share mouse and
+Windows servers share their mouse and Ctrl+V with Mac clients. Mac servers share mouse and
 keyboard with Windows clients and opted-in Linux clients.
 
   --side <name>       Client position: left (default), right, top, bottom, left2, etc.
@@ -142,9 +142,19 @@ async function main() {
         attempts = 0
       }
       if (channel.control && compatibleControl(channel.control, peerControl))
-        startControl(channel, mode === "listen" && edge ? sideEdge(channel.side) : edge, { router, log })
+        startControl(channel, mode === "listen" && edge ? sideEdge(channel.side) : edge, {
+          router, log, preparePaste: () => session.preparePaste(),
+        })
+      else if (values["clipboard-only"])
+        log("Clipboard only. This computer started with --clipboard-only.")
+      else if (control === "receive-mouse" && !peerControl)
+        log("Clipboard only. The server offered no mouse control. On the PC, check for Windows and pc2pc v0.1.8 or newer with npm start -- --version, then restart with npm start.")
+      else if (control === "send-mouse" && !peerControl)
+        log("Clipboard only. The client did not request mouse control. On the Mac, use pc2pc v0.1.8 or newer and reconnect without --clipboard-only.")
+      else if (control === "send" && peerControl === "send-mouse")
+        log("Clipboard only. Both computers are sending input. On the Mac, use --side instead of --control to receive the PC mouse.")
       else if (control || peerControl)
-        console.log(`${peer}Clipboard only. Mouse and keyboard sharing is disabled, unsupported or in use.`)
+        log("Clipboard only. Mouse and keyboard sharing is disabled, unsupported or in use.")
       onPaired?.()
       onPaired = undefined
     })
@@ -169,7 +179,7 @@ async function main() {
         stop()
       }
     })
-    hub.attach(channel, log)
+    let session = hub.attach(channel, log)
   }
   process.once("SIGINT", stop)
   process.once("SIGTERM", stop)
