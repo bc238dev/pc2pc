@@ -5,6 +5,10 @@ struct Crossing {
     let edge: String
     let width: Int
     let height: Int
+    var id = 0
+    var name = ""
+    var section = 0
+    var count = 1
     var depth = 0
     var offset = 0
     var horizontal: Bool { edge == "right" || edge == "left" }
@@ -22,7 +26,9 @@ struct Crossing {
         guard outward(dx, dy) > 0, forward ? p >= end - 1 : p <= start,
               bounds.insetBy(dx: -1, dy: -1).contains(point) else { return false }
         let ratio = horizontal ? (point.y - bounds.minY) / bounds.height : (point.x - bounds.minX) / bounds.width
-        offset = min(length, max(0, Int(ratio * CGFloat(length))))
+        let scaled = max(0, min(1, ratio)) * CGFloat(count)
+        guard min(count - 1, Int(scaled)) == section else { return false }
+        offset = min(length, max(0, Int((scaled - CGFloat(section)) * CGFloat(length))))
         depth = min(3, extent)
         return true
     }
@@ -36,7 +42,7 @@ struct Crossing {
         return horizontal ? "move \(p) \(offset)" : "move \(offset) \(p)"
     }
     func restore(_ bounds: CGRect) -> CGPoint {
-        let ratio = CGFloat(offset) / CGFloat(max(1, length))
+        let ratio = (CGFloat(section) + CGFloat(offset) / CGFloat(max(1, length))) / CGFloat(count)
         if horizontal {
             return CGPoint(x: forward ? bounds.maxX - 12 : bounds.minX + 12,
                            y: bounds.minY + ratio * (bounds.height - 1))
@@ -58,17 +64,44 @@ let keys: [Int64: Int] = [
 ]
 let modifiers: [(CGEventFlags, Int)] = [(.maskShift,16),(.maskControl,17),(.maskAlternate,18),(.maskCommand,91)]
 
-func send(_ line: String) {
-    print(line)
+func output(_ id: Int, _ line: String) {
+    print("\(id) \(line)")
     fflush(stdout)
 }
 
 final class Controller {
-    var crossing: Crossing
+    var screens = [Crossing]()
+    var crossing: Crossing!
     var parkedCursor: CGPoint?
     var held = Set<Int>()
     var tap: CFMachPort?
-    init(_ crossing: Crossing) { self.crossing = crossing }
+    func send(_ line: String) { output(crossing.id, line) }
+
+    func configure(_ line: String) {
+        let args = line.split(separator: " ")
+        guard args.count >= 2, let id = Int(args[1]) else { return }
+        if args[0] == "remove" {
+            if crossing?.id == id { leave() }
+            screens.removeAll { $0.id == id }
+        } else if args[0] == "add", args.count == 6,
+                  let w = Int(args[4]), let h = Int(args[5]), w > 0, h > 0 {
+            screens.append(Crossing(edge: String(args[2]), width: w, height: h, id: id, name: String(args[3])))
+            screens.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            output(id, "ready")
+        } else { return }
+        for edge in ["left", "right", "top", "bottom"] {
+            let indices = screens.indices.filter { screens[$0].edge == edge }
+            for (section, index) in indices.enumerated() {
+                screens[index].section = section
+                screens[index].count = indices.count
+            }
+        }
+    }
+
+    func target(_ point: CGPoint, _ bounds: CGRect, _ dx: Int, _ dy: Int) -> Crossing? {
+        for var screen in screens where screen.enter(point, bounds, dx, dy) { return screen }
+        return nil
+    }
 
     func leave() {
         guard parkedCursor != nil else { return }
@@ -78,6 +111,7 @@ final class Controller {
         CGAssociateMouseAndMouseCursorPosition(1)
         CGDisplayShowCursor(CGMainDisplayID())
         send("release")
+        crossing = nil
     }
     func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let original = Unmanaged.passUnretained(event)
@@ -90,7 +124,8 @@ final class Controller {
         let dy = Int(event.getIntegerValueField(.mouseEventDeltaY))
         guard let parkedCursor else {
             guard type == .mouseMoved, modifiers.allSatisfy({ !event.flags.contains($0.0) }),
-                  crossing.enter(event.location, CGDisplayBounds(CGMainDisplayID()), dx, dy) else { return original }
+                  let screen = target(event.location, CGDisplayBounds(CGMainDisplayID()), dx, dy) else { return original }
+            crossing = screen
             self.parkedCursor = event.location
             // Keep receiving relative movement without moving the Mac cursor.
             CGAssociateMouseAndMouseCursorPosition(0)
@@ -146,13 +181,23 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
         precondition(!c.move(-dx, -dy))
         precondition(bounds.contains(c.restore(bounds)))
     }
-    print("PASS: all four screen edges")
+    let layout = Controller()
+    layout.configure("add 2 left left2 1921 1081")
+    layout.configure("add 1 left left 1921 1081")
+    layout.configure("add 3 top top 1281 721")
+    for (y, id) in [(150, 1), (450, 2)] {
+        let screen = layout.target(CGPoint(x: 0, y: y), bounds, -1, 0)!
+        precondition(screen.id == id && screen.position == "move 1917 540")
+        precondition(abs(screen.restore(bounds).y - CGFloat(y)) < 1)
+    }
+    precondition(layout.target(CGPoint(x: 400, y: 0), bounds, 0, -1)?.id == 3)
+    layout.configure("remove 1")
+    precondition(layout.target(CGPoint(x: 0, y: 150), bounds, -1, 0)?.id == 2)
+    print("PASS: all four screen edges and shared edge routing")
     exit(0)
 }
 
-let args = CommandLine.arguments
-guard args.count == 4, let w = Int(args[2]), let h = Int(args[3]), w > 0, h > 0 else { exit(1) }
-let controller = Controller(Crossing(edge: args[1], width: w, height: h))
+let controller = Controller()
 let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
     .rightMouseDown, .rightMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseUp,
     .otherMouseDragged, .scrollWheel, .keyDown, .keyUp, .flagsChanged]
@@ -168,11 +213,12 @@ controller.tap = tap
 CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
 CGEvent.tapEnable(tap: tap, enable: true)
 DispatchQueue.global().async {
-    while readLine() != nil {}
+    while let line = readLine() {
+        DispatchQueue.main.async { controller.configure(line) }
+    }
     DispatchQueue.main.async {
         controller.leave()
         exit(0)
     }
 }
-send("ready")
 CFRunLoopRun()

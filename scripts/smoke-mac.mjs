@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto"
 import { once } from "node:events"
 import { SecureChannel } from "../src/secure-channel.ts"
 import { NativeClipboard } from "../src/native.ts"
-import { ClipboardSession } from "../src/session.ts"
+import { ClipboardHub } from "../src/session.ts"
 
 if (process.platform !== "darwin") throw new Error("This smoke test requires macOS.")
 let root = fs.mkdtempSync(path.join(os.tmpdir(), "pc2pc-bridge-native-"))
@@ -32,8 +32,10 @@ try {
   b = new SecureChannel(socket, key, false)
   a.on("fault", (error) => console.error(error.message))
   b.on("fault", (error) => console.error(error.message))
-  sa = new ClipboardSession(a, left, { cache: path.join(root, "a"), log() {} })
-  sb = new ClipboardSession(b, right, { cache: path.join(root, "b"), log() {} })
+  sa = new ClipboardHub(left, { cache: path.join(root, "a"), log() {} })
+  sa.attach(a)
+  sb = new ClipboardHub(right, { cache: path.join(root, "b"), log() {} })
+  sb.attach(b)
   await until(() => sa.revision && sb.revision)
   await left.write({ kind: "text", text: "Native clipboard → encrypted TCP → native clipboard 🌍" })
   await until(
@@ -60,8 +62,6 @@ try {
   assert.equal(fs.statSync(path.join(snapshot.paths[0], "empty")).isDirectory(), true)
   console.log("PASS: Mac native folder references and file bytes through encrypted TCP")
 } finally {
-  sa?.close()
-  sb?.close()
   a?.close()
   b?.close()
   server.close()

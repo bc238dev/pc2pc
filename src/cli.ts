@@ -6,25 +6,28 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, readFileSync } from "node:fs"
 import { parseArgs } from "node:util"
 import pkg from "../package.json" with { type: "json" }
+import { ServerSides, opposite, sideEdge } from "./sides.ts"
 import { SecureChannel } from "./secure-channel.ts"
 import { pairingCredentials } from "./credentials.ts"
 import { NativeClipboard } from "./native.ts"
 import { LinuxClipboard } from "./linux.ts"
 import { runLinuxControl } from "./linux-control.ts"
-import { ClipboardSession } from "./session.ts"
+import { ClipboardHub } from "./session.ts"
 import { DEFAULT_LIMIT } from "./transfer.ts"
-import { controlMode, startControl } from "./control.ts"
+import { controlMode, startControl, MacInput } from "./control.ts"
 
 let help = `${pkg.name} — share clipboards and control Windows or Linux from a Mac
 
   pc2pc [listen] [--bind <local-IP>]
-  pc2pc connect <host>    Retry every 5 seconds if the server is offline
+  pc2pc connect <host> [--side <name>]
 
-Enter the same passphrase (5–12 characters) on both computers once.
+Enter the same passphrase (5–12 characters) on all computers once.
+New copies sync to all connected clients. Each connection needs a unique side name.
 The pairing key is saved after a successful connection.
 Windows clients allow the paired Mac server to control their mouse and keyboard.
 
-  --control <edge>    Mac screen edge: left (default), right, top or bottom
+  --side <name>       Client position: left (default), right, top, bottom, left2, etc.
+  --control <edge>    Mac screen edge (default for clients without --side)
   --allow-control     Accept control on Linux or Windows (automatic on Windows clients)
   --clipboard-only    Disable mouse and keyboard sharing
   --reset             Prompt again and replace the saved key after pairing
@@ -65,6 +68,7 @@ async function main() {
       help: { type: "boolean", short: "h" },
       reset: { type: "boolean" },
       control: { type: "string" },
+      side: { type: "string" },
       "allow-control": { type: "boolean" },
       "clipboard-only": { type: "boolean" },
       port: { type: "string", default: "29810" },
@@ -89,13 +93,24 @@ async function main() {
     throw new Error("Invalid port or size limit.")
   }
   let { role: control, edge } = controlMode(mode, values)
+  if (values.side !== undefined && (mode !== "connect" || !sideEdge(values.side)))
+    throw new Error(
+      "Use --side on clients only. Start with left, right, top or bottom and optionally add letters, digits, - or _ (32 characters max).",
+    )
+  let side = mode === "listen" ? edge : values.side ?? (edge && opposite.get(edge))
+  if (mode === "connect" && edge && sideEdge(side) !== opposite.get(edge))
+    throw new Error("The client --side must be opposite the Mac client’s --control edge.")
   let passphrase = process.env.PC2PC_PASSPHRASE
   delete process.env.PC2PC_PASSPHRASE
   let { key, onPaired } = await pairingCredentials({ reset: values.reset, passphrase })
   let cache = path.resolve(values.cache ?? path.join(os.homedir(), ".pc2pc", "received"))
   mkdirSync(cache, { recursive: true, mode: 0o700 })
   let clipboard = process.platform === "linux" ? new LinuxClipboard() : new NativeClipboard()
-  let active: SecureChannel | undefined, server: net.Server | undefined
+  let hub = new ClipboardHub(clipboard, { cache, limit })
+  let active = new Set<SecureChannel>()
+  let sides = new ServerSides()
+  let mac = new MacInput()
+  let server: net.Server | undefined
   let retry: NodeJS.Timeout | undefined
   let attempts = 0
   let stopping = false
@@ -104,7 +119,7 @@ async function main() {
     stopping = true
     clearTimeout(retry)
     server?.close()
-    active?.close()
+    for (let channel of active) channel.close()
     clipboard.close()
   }
   function connect() {
@@ -112,32 +127,36 @@ async function main() {
     attach(net.connect(port, host))
   }
   function attach(socket: net.Socket) {
-    if (stopping || active) return socket.destroy()
-    let channel = new SecureChannel(socket, key, mode === "connect", control)
+    if (stopping) return socket.destroy()
+    let channel = new SecureChannel(socket, key, mode === "connect", control, { side, sides })
     let canRetry = true
-    active = channel
-    active.once("ready", (peerControl) => {
+    active.add(channel)
+    let peer = mode === "listen" ? `[${socket.remoteAddress}:${socket.remotePort}] ` : ""
+    let log = (message: string) => console.log(peer + message)
+    channel.once("ready", (peerControl) => {
+      if (channel.side) peer = `[${channel.side}] `
+      if (mode === "listen") log(`Connected from ${socket.remoteAddress}.`)
       if (attempts) {
         console.log(`Reconnected to ${host}:${port}.`)
         attempts = 0
       }
-      if (control && peerControl === (control === "send" ? "receive" : "send"))
-        startControl(channel, edge)
+      if (channel.control && peerControl === (channel.control === "send" ? "receive" : "send"))
+        startControl(channel, mode === "listen" && edge ? sideEdge(channel.side) : edge, { mac, log })
       else if (control || peerControl)
-        console.log("Clipboard only. Mouse and keyboard sharing is disabled or unsupported by one peer.")
+        console.log(`${peer}Clipboard only. Mouse and keyboard sharing is disabled, unsupported or in use.`)
       onPaired?.()
       onPaired = undefined
     })
-    active.on("fault", (error, retryable) => {
+    channel.on("fault", (error, retryable) => {
       if (!retryable) canRetry = false
-      console.error(`Connection failed: ${error.message}`)
+      console.error(`${peer}Connection failed: ${error.message}`)
       if (/unable to authenticate/i.test(error.message) && passphrase === undefined)
         console.error("Check that the passphrases match. Restart with --reset to enter a new one.")
     })
-    active.on("close", (reason) => {
-      active = undefined
+    channel.on("close", (reason) => {
+      active.delete(channel)
       if (stopping) return
-      console.log(`Disconnected: ${reason}`)
+      console.log(`${peer}Disconnected: ${reason}`)
       if (mode === "connect") {
         if (canRetry) {
           attempts++
@@ -149,7 +168,7 @@ async function main() {
         stop()
       }
     })
-    new ClipboardSession(active, clipboard, { cache, limit })
+    hub.attach(channel, log)
   }
   process.once("SIGINT", stop)
   process.once("SIGTERM", stop)

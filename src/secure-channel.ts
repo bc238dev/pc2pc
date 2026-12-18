@@ -1,3 +1,4 @@
+import { sideEdge, type ServerSides } from "./sides.ts"
 import type { Socket } from "node:net"
 import { EventEmitter } from "node:events"
 import { randomBytes, hkdfSync, createCipheriv, createDecipheriv } from "node:crypto"
@@ -9,6 +10,8 @@ export function parseKey(value: string) {
   if (!/^[a-f0-9]{64}$/i.test(value ?? "")) throw new Error("Pairing key must be 64 hexadecimal characters.")
   return Buffer.from(value, "hex")
 }
+
+type ControlRole = "send" | "receive"
 
 // A fresh salt per endpoint produces independent directional keys per connection.
 // AEAD sequence numbers reject reordering/replays; the role byte blocks reflection.
@@ -26,13 +29,23 @@ export class SecureChannel extends EventEmitter {
   private peerEnded = false
   private closeReason?: string
   private paused = false
-  private control?: "send" | "receive"
+  private sides?: ServerSides
+  side?: string
+  control?: ControlRole
 
-  constructor(socket: Socket, key: Buffer, initiator: boolean, control?: "send" | "receive") {
+  constructor(
+    socket: Socket,
+    key: Buffer,
+    initiator: boolean,
+    control?: ControlRole,
+    options: { side?: string; sides?: ServerSides } = {},
+  ) {
     super()
     this.socket = socket
     this.isClient = initiator
     this.control = control
+    this.side = options.side
+    if (!initiator) this.sides = options.sides
     this.hello = Buffer.concat([MAGIC, Buffer.from([initiator ? 1 : 0]), randomBytes(32)])
     this.key = key
     socket.setNoDelay(true)
@@ -97,7 +110,7 @@ export class SecureChannel extends EventEmitter {
       this.txKey = derive(this.hello[4] ? "client" : "server")
       this.rxKey = derive(this.hello[4] ? "server" : "client")
       this.pending = this.pending.subarray(HELLO_SIZE)
-      this.send({ type: "authenticate", version: 1, control: this.control })
+      if (!this.sides) this.send({ type: "authenticate", version: 1, control: this.control, side: this.side })
     }
     while (!this.paused && !this.socket.destroyed && this.pending.length >= 4) {
       let size = this.pending.readUInt32BE(0)
@@ -109,12 +122,34 @@ export class SecureChannel extends EventEmitter {
       nonce.writeBigUInt64BE(this.rxSequence++, 4)
       let decipher = createDecipheriv("aes-256-gcm", this.rxKey!, nonce)
       decipher.setAuthTag(frame.subarray(-16))
-      let message = JSON.parse(
-        Buffer.concat([decipher.update(frame.subarray(0, -16)), decipher.final()]).toString("utf8"),
-      )
+      let message
+      try {
+        message = JSON.parse(
+          Buffer.concat([decipher.update(frame.subarray(0, -16)), decipher.final()]).toString("utf8"),
+        )
+      } catch (error) {
+        // Let a client with a mismatched key detect authentication failure
+        // instead of treating a silent close as a retryable network outage.
+        if (!this.authenticated && this.sides) this.send({ type: "authenticate", version: 1 })
+        throw error
+      }
       if (!this.authenticated) {
+        if (this.isClient && message.type === "side-taken" && sideEdge(message.side))
+          throw new Error(`Connection name "${message.side}" is in use. Choose a different --side name.`)
         if (message.type !== "authenticate" || message.version !== 1)
           throw new Error("Authentication required.")
+        if (this.sides) {
+          let side = message.side ?? this.side ?? "left"
+          if (!this.sides.claim(this, side, message.control)) {
+            this.send({ type: "side-taken", side })
+            this.closeReason = `Connection name "${side}" is in use.`
+            this.pause()
+            this.socket.destroySoon()
+            return
+          }
+          this.side = side
+          this.send({ type: "authenticate", version: 1, control: this.control, side })
+        } else if (this.isClient && sideEdge(message.side)) this.side = message.side
         this.authenticated = true
         this.socket.setTimeout(0)
         this.emit("ready", message.control)

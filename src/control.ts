@@ -2,8 +2,7 @@ import { spawn } from "node:child_process"
 import { createInterface } from "node:readline"
 import { nativeCommand } from "./native.ts"
 import type { SecureChannel } from "./secure-channel.ts"
-
-let opposite = new Map([["left", "right"], ["right", "left"], ["top", "bottom"], ["bottom", "top"]])
+import { opposite, sideEdge } from "./sides.ts"
 
 export function controlMode(
   mode: string,
@@ -51,24 +50,76 @@ export function macShortcuts(send: (event: string) => void) {
   }
 }
 
-export function startControl(channel: SecureChannel, edge?: string, command = nativeCommand(process.platform, true)) {
+type Command = ReturnType<typeof nativeCommand>
+
+function launch([program, ...args]: Command, line: (event: string) => void, fail: (error: Error) => void) {
+  let child = spawn(program, args, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
+  child.on("error", fail)
+  child.stdin.on("error", fail)
+  child.on("exit", () => fail(new Error("Input helper stopped.")))
+  createInterface({ input: child.stdout }).on("line", line)
+  return child
+}
+
+// A single event tap owns the cursor. Route by a fresh ID so buffered input
+// from a disconnected screen can never reach a replacement with the same name.
+export class MacInput {
+  private helper?: ReturnType<typeof launch>
+  private nextId = 0
+  private screens = new Map<number, { channel: SecureChannel; send: (event: string) => void }>()
+
+  add(command: Command, channel: SecureChannel, edge: string, size: string, send: (event: string) => void) {
+    if (!this.helper) {
+      let child = launch(command, (line) => {
+        let split = line.indexOf(" ")
+        this.screens.get(Number(line.slice(0, split)))?.send(line.slice(split + 1))
+      }, (error) => {
+        if (this.helper !== child) return
+        this.helper = undefined
+        for (let { channel } of this.screens.values()) channel.fail(error)
+        this.screens.clear()
+      })
+      this.helper = child
+    }
+    let child = this.helper
+    let id = ++this.nextId
+    this.screens.set(id, { channel, send })
+    child.stdin.write(`add ${id} ${edge} ${channel.side ?? edge} ${size}\n`)
+    channel.once("close", () => {
+      if (!this.screens.delete(id)) return
+      if (this.screens.size) child.stdin.write(`remove ${id}\n`)
+      else {
+        this.helper = undefined
+        child.stdin.end()
+      }
+    })
+  }
+}
+
+export function startControl(
+  channel: SecureChannel,
+  edge?: string,
+  options: { command?: Command; mac?: MacInput; log?: (message: string) => void } = {},
+) {
+  let { command = nativeCommand(process.platform, true), mac = new MacInput(), log = console.log } = options
+  let registered = false
   let helper: ReturnType<typeof spawn> | undefined
   let closed = false
   let onReceiver = false
   let receiverIsClient = edge ? !channel.isClient : channel.isClient
   // The configured edge is relative to the Mac, which can itself be the client.
-  let clientSide = edge && channel.isClient ? opposite.get(edge) : edge
+  let clientSide = edge ? channel.side ?? (channel.isClient ? opposite.get(edge) : edge) : undefined
   function logReady(side: string) {
-    let macEdge = receiverIsClient ? side : opposite.get(side)
-    console.log(`Control enabled. Client (${side}). Move past the Mac's ${macEdge} edge. Press Esc on the Mac to return.`)
+    let macEdge = receiverIsClient ? sideEdge(side) : opposite.get(sideEdge(side)!)
+    log(`Control enabled. Client (${side}). Move past the Mac's ${macEdge} edge. Press Esc on the Mac to return.`)
   }
   function logCrossing(event: string, side?: unknown) {
     if (!onReceiver && event.startsWith("move ")) onReceiver = true
     else if (onReceiver && event === "release") onReceiver = false
     else return
     let destination = onReceiver === receiverIsClient ? "client" : "server"
-    let location = destination === "client" && typeof side === "string" && opposite.has(side) ? side : undefined
-    console.log(`[${new Date().toLocaleString()}] In ${destination}${location ? ` (${location})` : ""}`)
+    let location = destination === "client" && typeof side === "string" && sideEdge(side) ? side : undefined
+    log(`[${new Date().toLocaleString()}] In ${destination}${location ? ` (${location})` : ""}`)
     return location
   }
   let lastPing = Date.now()
@@ -84,43 +135,32 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
   channel.once("close", () => {
     closed = true
     clearInterval(heartbeat)
-    // EOF restores the Mac cursor and releases held buttons/keys on the receiver.
+    // EOF releases held buttons and keys on the receiver.
     helper?.stdin?.end()
   })
-  function launch(args: string[]) {
-    let [program, ...base] = command
-    let child = spawn(program, [...base, ...args], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })
-    helper = child
-    let fail = (error: Error) => {
-      if (!closed) channel.fail(error)
+  function onInput(event: string) {
+    if (closed || channel.socket.destroyed) return
+    if (event === "ready" && edge && clientSide) {
+      logReady(clientSide)
+      channel.send({ type: "control", event: "ping", clientSide })
+      return
     }
-    child.on("error", fail)
-    child.stdin.on("error", fail)
-    child.on("exit", () => fail(new Error("Input helper stopped.")))
-    createInterface({ input: child.stdout }).on("line", (event) => {
-      if (closed || channel.socket.destroyed) return
-      if (event === "ready" && edge && clientSide) {
-        logReady(clientSide)
-        // Older receivers already understand ping and ignore the optional side.
-        channel.send({ type: "control", event: "ping", clientSide })
-        return
-      }
-      forward(event)
-    })
-    if (!edge) console.log("Allowing the paired Mac to control this desktop. Press Ctrl+C here to stop.")
+    forward(event)
   }
   channel.on("control", (event: unknown, side: unknown) => {
     if (event === "ping") {
       lastPing = Date.now()
-      if (!edge && !clientSide && typeof side === "string" && opposite.has(side)) {
+      if (!edge && !clientSide && typeof side === "string" && sideEdge(side)) {
         clientSide = side
         logReady(side)
       }
       return
     }
     if (typeof event === "string" && event.length <= 32) {
-      if (edge && !helper && /^screen [1-9]\d{0,4} [1-9]\d{0,4}$/.test(event))
-        return launch([edge, ...event.split(" ").slice(1)])
+      if (edge && !registered && /^screen [1-9]\d{0,4} [1-9]\d{0,4}$/.test(event)) {
+        registered = true
+        return mac.add(command, channel, edge, event.slice(7), onInput)
+      }
       if (!edge && helper && validInput(event)) {
         if (helper.stdin!.writableLength > 65536) throw new Error("Remote input helper is unresponsive.")
         helper.stdin!.write(event + "\n")
@@ -130,5 +170,10 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
     }
     throw new Error("Invalid remote input event.")
   })
-  if (!edge) launch([])
+  if (!edge) {
+    helper = launch(command, onInput, (error) => {
+      if (!closed) channel.fail(error)
+    })
+    log("Allowing the paired Mac to control this desktop. Press Ctrl+C here to stop.")
+  }
 }

@@ -8,23 +8,24 @@ import { once } from "node:events"
 import { randomBytes } from "node:crypto"
 import { SecureChannel, parseKey } from "../src/secure-channel.ts"
 import { Receiver, prepareFiles, prepareContent, sendBundle, safeRelative } from "../src/transfer.ts"
-import { ClipboardSession } from "../src/session.ts"
-import { controlMode, macShortcuts, startControl, validInput } from "../src/control.ts"
+import { ClipboardHub } from "../src/session.ts"
+import { ServerSides, sideEdge } from "../src/sides.ts"
+import { MacInput, controlMode, macShortcuts, startControl, validInput } from "../src/control.ts"
 
 function temporary(t) {
   let root = fs.mkdtempSync(path.join(os.tmpdir(), "pc2pc-bridge-test-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   return root
 }
-async function pair(t, otherKey, clientControl, serverControl) {
+async function pair(t, otherKey, clientControl, serverControl, sides, side) {
   let key = randomBytes(32)
   let server = net.createServer()
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   let accepted = once(server, "connection")
   let socket = net.connect(server.address().port, "127.0.0.1")
   let [remote] = await accepted
-  let a = new SecureChannel(socket, key, true, clientControl)
-  let b = new SecureChannel(remote, otherKey ?? key, false, serverControl)
+  let a = new SecureChannel(socket, key, true, clientControl, { side })
+  let b = new SecureChannel(remote, otherKey ?? key, false, serverControl, { sides })
   t.after(() => {
     a.close()
     b.close()
@@ -129,15 +130,17 @@ test("authenticated control coexists with clipboard frames and closes both helpe
     ${script}
   `, path.join(folder, name)]
   let log = t.mock.method(console, "log", () => {})
-  startControl(b, mac.edge, fake("mac", `
-    fs.writeFileSync(file, process.argv.slice(2).join(" ") + " ")
-    console.log("ready")
-    console.log("move 17 33\\nmove 18 33\\nbutton 0 1\\nkey 65 1\\nscroll 0 -120\\nrelease")
-  `))
-  startControl(a, undefined, fake("win", `
+  startControl(b, mac.edge, { command: fake("mac", `
+    process.stdin.once("data", chunk => {
+      fs.writeFileSync(file, chunk)
+      console.log("1 ready")
+      console.log("1 move 17 33\\n1 move 18 33\\n1 button 0 1\\n1 key 65 1\\n1 scroll 0 -120\\n1 release")
+    })
+  `) })
+  startControl(a, undefined, { command: fake("win", `
     process.stdin.on("data", chunk => fs.appendFileSync(file, chunk))
     console.log("screen 1920 1080")
-  `))
+  `) })
   let read = name => {
     let file = path.join(folder, name)
     return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""
@@ -148,7 +151,7 @@ test("authenticated control coexists with clipboard frames and closes both helpe
   assert.equal((await received)[0].type, "received")
   b.close()
   await until(() => read("mac").endsWith("closed") && read("win").endsWith("closed"))
-  assert.equal(read("mac"), "left 1920 1080 closed")
+  assert.equal(read("mac"), "add 1 left left 1920 1080\nclosed")
   assert.equal(read("win"), "move 17 33\nmove 18 33\nbutton 0 1\nkey 65 1\nscroll 0 -120\nrelease\nclosed")
   let lines = log.mock.calls.map(call => call.arguments[0])
   let ready = lines.filter(line => line.startsWith("Control enabled."))
@@ -288,12 +291,10 @@ test("two real TCP sessions synchronize new copies without echoing or publishing
     right = new FakeClipboard()
   let root = temporary(t)
   let leftLog = [], rightLog = []
-  let sa = new ClipboardSession(a, left, { cache: path.join(root, "a"), log: (line) => leftLog.push(line) })
-  let sb = new ClipboardSession(b, right, { cache: path.join(root, "b"), log: (line) => rightLog.push(line) })
-  t.after(() => {
-    sa.close()
-    sb.close()
-  })
+  let sa = new ClipboardHub(left, { cache: path.join(root, "a"), log: (line) => leftLog.push(line) })
+  sa.attach(a)
+  let sb = new ClipboardHub(right, { cache: path.join(root, "b"), log: (line) => rightLog.push(line) })
+  sb.attach(b)
   await Promise.all([once(a, "ready"), once(b, "ready")])
   await until(() => sa.revision && sb.revision)
   assert.equal(left.writes + right.writes, 0)
@@ -331,7 +332,7 @@ test("a new local copy during receipt is preserved", async (t) => {
   let channel = new (await import("node:events")).EventEmitter()
   let messages = []
   channel.send = (message) => messages.push(message)
-  let session = new ClipboardSession(channel, clipboard, { cache: root, log() {} })
+  let session = new ClipboardHub(clipboard, { cache: root, log() {} }).attach(channel)
   t.after(() => session.close())
   let bundle = prepareContent({ kind: "text", text: "remote text" })
   await sendBundle(
@@ -352,7 +353,7 @@ test("disconnect removes an incomplete receive", async (t) => {
   let root = temporary(t),
     clipboard = new FakeClipboard()
   let channel = new (await import("node:events")).EventEmitter()
-  let session = new ClipboardSession(channel, clipboard, { cache: root, log() {} })
+  let session = new ClipboardHub(clipboard, { cache: root, log() {} }).attach(channel)
   await session.receive({
     type: "offer",
     id: "a".repeat(36),
@@ -390,7 +391,7 @@ test("a burst of small files fits through one TCP session", async (t) => {
   let source = path.join(root, "many")
   fs.mkdirSync(source)
   for (let i = 0; i < 100; i++) fs.writeFileSync(path.join(source, String(i)), String(i))
-  let session = new ClipboardSession(b, clipboard, { cache: path.join(root, "received"), log() {} })
+  let session = new ClipboardHub(clipboard, { cache: path.join(root, "received"), log() {} }).attach(b)
   t.after(() => session.close())
   await Promise.all([once(a, "ready"), once(b, "ready")])
   await sendBundle(a, prepareFiles([source]))
@@ -403,4 +404,103 @@ test("a burst of small files fits through one TCP session", async (t) => {
 test("custom selection limit also applies to text and images", () => {
   assert.throws(() => prepareContent({ kind: "text", text: "猫" }, 2), /limit/)
   assert.throws(() => prepareContent({ kind: "image", data: "YWJj" }, 2), /limit/)
+})
+
+test("side names are unique until disconnect, including the implicit left", async (t) => {
+  let sides = new ServerSides()
+  for (let name of ["left", "right", "top", "bottom"]) assert.equal(sideEdge(name), name)
+  assert.equal(sideEdge("left2"), "left")
+  for (let bad of ["", "back", "left\nremove 1", "right ", "top".repeat(12), 42]) assert.equal(sideEdge(bad), undefined)
+  let first = await pair(t, undefined, undefined, undefined, sides)
+  await once(first.a, "ready")
+  assert.equal(first.a.side, "left")
+  let duplicate = await pair(t, undefined, "receive", "send", sides, "left")
+  let ready = false
+  duplicate.b.on("ready", () => { ready = true })
+  let [error, retryable] = await once(duplicate.a, "fault")
+  assert.match(error.message, /left.*in use.*--side/)
+  assert.equal(retryable, false)
+  assert.equal(ready, false)
+  let received = once(first.b, "message")
+  first.a.send({ type: "still-connected" })
+  await received
+  first.a.close()
+  await once(first.b, "close")
+  let replacement = await pair(t, undefined, undefined, undefined, sides, "left")
+  await once(replacement.a, "ready")
+  assert.equal(replacement.b.side, "left")
+})
+
+test("server broadcasts new copies and relays accepted text, images and folders without echo", async (t) => {
+  let root = temporary(t)
+  let sides = new ServerSides()
+  let server = new FakeClipboard()
+  let hub = new ClipboardHub(server, { cache: path.join(root, "server"), log() {} })
+  async function join(side) {
+    let { a, b } = await pair(t, undefined, undefined, undefined, sides, side)
+    let clipboard = new FakeClipboard()
+    let client = new ClipboardHub(clipboard, { cache: path.join(root, side), log() {} })
+    let joined = false
+    hub.attach(b, (line) => { if (line.startsWith("Paired")) joined = true })
+    client.attach(a)
+    await until(() => joined && client.revision)
+    assert.equal(b.side, side)
+    return { clipboard, client, a, b }
+  }
+  let left = await join("left")
+  server.copy({ kind: "text", text: "before join" })
+  let second = await join("left2")
+  let right = await join("right")
+  await until(() => left.clipboard.content.text === "before join")
+  assert.equal(second.clipboard.writes + right.clipboard.writes, 0)
+  server.copy({ kind: "text", text: "broadcast" })
+  await hub.poll()
+  let clients = [left, second, right]
+  await until(() => clients.every(c => c.clipboard.content.text === "broadcast"))
+  second.clipboard.copy({ kind: "text", text: "relay" })
+  await second.client.poll()
+  await until(() => [server, left.clipboard, right.clipboard].every(c => c.content.text === "relay"))
+  await Promise.all([hub.poll(), ...clients.map(c => c.client.poll())])
+  assert.deepEqual([server.writes, ...clients.map(c => c.clipboard.writes)], [1, 3, 1, 2])
+  second.a.close()
+  await once(second.b, "close")
+  right.clipboard.copy({ kind: "image", data: "YWJj" })
+  await right.client.poll()
+  await until(() => left.clipboard.content.kind === "image")
+  assert.equal(left.clipboard.content.data, "YWJj")
+  assert.equal(path.basename(left.clipboard.content.paths[0]), path.basename(server.content.paths[0]))
+  let folder = path.join(root, "album")
+  fs.mkdirSync(folder)
+  fs.writeFileSync(path.join(folder, "x"), "photo")
+  left.clipboard.copy({ kind: "files", paths: [folder] })
+  await left.client.poll()
+  await until(() => right.clipboard.content.kind === "files")
+  assert.equal(fs.readFileSync(path.join(right.clipboard.content.paths[0], "x"), "utf8"), "photo")
+})
+
+test("one Mac helper routes input to the named client and survives peer loss", async (t) => {
+  let sides = new ServerSides(), mac = new MacInput()
+  let command = [process.execPath, "-e", `
+    require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+      let [action, id, edge, name] = line.split(" ")
+      if (action === "add") console.log(id + " move " + (name === "left" ? 1 : 2) + " 0")
+      else console.log("2 key 65 1")
+    })
+  `]
+  async function connect(side) {
+    let { a, b } = await pair(t, undefined, "receive", "send", sides, side)
+    let events = []
+    a.on("control", event => events.push(event))
+    await once(a, "ready")
+    startControl(b, "left", { mac, command, log() {} })
+    a.send({ type: "control", event: "screen 800 600" })
+    await until(() => events.length)
+    return { a, events }
+  }
+  let first = await connect("left")
+  let next = await connect("left2")
+  assert.deepEqual(first.events, ["move 1 0"])
+  assert.deepEqual(next.events, ["move 2 0"])
+  first.a.close()
+  await until(() => next.events.includes("key 65 1"))
 })

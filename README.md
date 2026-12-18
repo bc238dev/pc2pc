@@ -1,8 +1,8 @@
 # pc2pc
 
-Safely sync clipboard text, images, files and folders between two computers on the same network.
+Safely sync clipboard text, images, files and folders across computers on the same network.
 
-## Setup on both computers
+## Setup on each computer
 
 Use Node.js 26.15.1+ (`nvm use` if installed) and run `npm link` in this folder to install `pc2pc`.
 
@@ -12,11 +12,23 @@ Use Node.js 26.15.1+ (`nvm use` if installed) and run `npm link` in this folder 
 
 ## Connect
 
-On A, run `pc2pc`. On B, use A’s displayed IP, for example `pc2pc connect 192.168.1.20`.
+Run `pc2pc` on the server. On each client, use the server’s displayed IP and a unique position relative to the server. For example, run one command per client.
 
-Enter the same passphrase (5–12 characters) on both. After **Paired**, copy and paste normally. The pairing key is saved for next time. Add `--reset` on both to change it.
+```sh
+pc2pc connect 192.168.1.20                 # left
+pc2pc connect 192.168.1.20 --side right
+pc2pc connect 192.168.1.20 --side left2
+```
 
-**All new copies sync automatically, including passwords.** Use trusted computers. If the server stops or is offline, the client retries every 5 seconds. Press Ctrl+C on the client to stop reconnecting.
+Names start with `left`, `right`, `top` or `bottom`. You can append letters, digits, hyphens or underscores, up to 32 characters total. Omitting `--side` defaults to `left` unless the Mac server sets a different default with `--control`. If the name is in use, choose another. Disconnecting frees the name.
+
+Enter the same passphrase (5–12 characters) on all computers. After **Paired**, copy and paste normally. The pairing key is saved for next time. Use `--reset` on each computer to change it.
+
+**All new copies, including passwords, sync to the server and every connected client.** Use trusted computers. Joining does not send existing clipboard contents. If the server is offline, clients retry every 5 seconds. Press Ctrl+C on a client to stop reconnecting.
+
+## Mouse and keyboard
+
+A Mac server routes input to the client at the edge you cross. Clients sharing an edge split it into equal sections in name order, from top to bottom or left to right. For example, with `left` and `left2`, the upper half leads to `left` and the lower half to `left2`. Clipboard-only clients do not take up screen space.
 
 While controlling Windows or Linux from a Mac, **Command** acts as **Ctrl** for all shortcuts, including Cmd+Z for undo and Cmd+C for copy. It no longer sends the Windows or Super key. Press Esc to return to the Mac.
 
