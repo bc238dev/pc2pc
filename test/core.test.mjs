@@ -149,6 +149,7 @@ test("PC Ctrl shortcuts only reach the active Mac and Ctrl+V waits for a fresh c
   a.on("control", event => { if (event === "paste") pasted.push(mac.content.text) })
   input("shortcut 90 0")
   input("move 1 1")
+  input("key 65 1") // Legacy helpers only accept shortcuts.
   input("shortcut 90 0")
   input("shortcut 90 1")
   pc.copy({ kind: "text", text: "just copied" })
@@ -165,6 +166,33 @@ test("PC Ctrl shortcuts only reach the active Mac and Ctrl+V waits for a fresh c
   assert.equal(fs.readFileSync(file, "utf8"), "move 1 1\nshortcut 90 0\nshortcut 90 1\npaste\nbutton 0 1\nrelease\n")
   let fault = once(a, "fault")
   b.send({ type: "control", event: "paste" })
+  assert.match((await fault)[0].message, /Invalid remote input/)
+})
+
+test("PC keys and trackpad drags reach only the active keyboard-capable Mac", async t => {
+  let file = path.join(temporary(t), "events")
+  let { a, b } = await pair(t, undefined, "receive-mouse", "send-mouse", new ServerSides(), "left")
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let input
+  let router = { add(command, channel, edge, size, send) {
+    assert.equal(size, "800 600 paste shortcuts keyboard")
+    input = send
+  } }
+  startControl(b, "left", { router, log() {} })
+  startControl(a, undefined, { log() {}, command: [process.execPath, "-e", `
+    process.stdin.on("data", chunk => require("node:fs").appendFileSync(process.argv[1], chunk))
+    console.log("screen 800 600 paste shortcuts keyboard")
+  `, file] })
+  await until(() => input)
+  let events = ["move 700 200", "key 16 1", "key 65 1", "key 65 0", "key 16 0",
+    "button 0 1", "move 500 300", "button 0 0", "release"]
+  input("key 66 1")
+  events.forEach(input)
+  input("key 67 1")
+  await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("release\n"))
+  assert.equal(fs.readFileSync(file, "utf8"), events.join("\n") + "\n")
+  let fault = once(a, "fault")
+  b.send({ type: "control", event: "key 65 1" })
   assert.match((await fault)[0].message, /Invalid remote input/)
 })
 

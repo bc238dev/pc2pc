@@ -149,7 +149,7 @@ public static class MouseSender {
 
     class Screen {
         public string id, edge, name;
-        public bool paste, shortcuts;
+        public bool paste, shortcuts, keyboard;
         public int width, height;
         public bool horizontal { get { return edge == "left" || edge == "right"; } }
         public bool forward { get { return edge == "right" || edge == "bottom"; } }
@@ -163,6 +163,10 @@ public static class MouseSender {
     static Rect source;
     static int depth, offset, section, count;
     static Hook callback = Handle;
+    static Hook keyboardCallback = HandleKeyboard;
+    static IntPtr keyboardHook;
+    static HashSet<int> pressed = new HashSet<int>();
+    static bool pasting;
     static ConcurrentQueue<string> commands = new ConcurrentQueue<string>();
     static BlockingCollection<string> output = new BlockingCollection<string>(4096);
     static volatile bool stopping;
@@ -179,7 +183,8 @@ public static class MouseSender {
         } else if (args[0] == "add") {
             screens.Add(new Screen { id = args[1], edge = args[2], name = args[3],
                 width = int.Parse(args[4]), height = int.Parse(args[5]), paste = args.Length >= 7 && args[6] == "paste",
-                shortcuts = args.Length == 8 && args[7] == "shortcuts" });
+                shortcuts = args.Length >= 8 && args[7] == "shortcuts",
+                keyboard = args.Length == 9 && args[8] == "keyboard" });
             screens.Sort((a,b) => StringComparer.Ordinal.Compare(a.name, b.name));
             Emit(args[1], "ready");
         }
@@ -241,6 +246,12 @@ public static class MouseSender {
     }
     static void Leave() {
         if (active == null) return;
+        if (keyboardHook != IntPtr.Zero) UnhookWindowsHookEx(keyboardHook);
+        keyboardHook = IntPtr.Zero;
+        if (pad != null) pad.Reset();
+        mouseButtons = 0;
+        pressed.Clear();
+        pasting = false;
         foreach (int id in hotkeys) UnregisterHotKey(IntPtr.Zero, id);
         hotkeys.Clear();
         Point p = Restore();
@@ -252,37 +263,96 @@ public static class MouseSender {
     static bool Capture(int message, MouseInfo info) {
         if ((info.flags & 1) != 0 || stopping) return false; // Ignore injected events.
         if (message == 0x200) { // WM_MOUSEMOVE
+            if (dragging) return true;
             Point previous;
             if (!GetCursorPos(out previous)) return false;
             int dx = info.point.x-previous.x, dy = info.point.y-previous.y;
             if (active == null) {
                 if (GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 || GetAsyncKeyState(4) < 0 ||
                     !Enter(info.point, dx, dy)) return false;
+                // Leave locally held modifiers and their eventual key-ups together.
+                if (active.keyboard && (GetAsyncKeyState(16) < 0 || GetAsyncKeyState(17) < 0 ||
+                    GetAsyncKeyState(18) < 0 || GetAsyncKeyState(91) < 0 || GetAsyncKeyState(92) < 0)) {
+                    active = null;
+                    return false;
+                }
                 // Suppressed moves are relative to the stationary Windows cursor.
                 // Park it away from clipping at the edge in either direction.
                 if (!SetCursorPos((source.left+source.right)/2, (source.top+source.bottom)/2)) {
                     active = null;
                     return false;
                 }
-                if (active.paste) RegisterShortcuts();
+                if (active.keyboard) {
+                    keyboardHook = SetWindowsHookEx(13, keyboardCallback, GetModuleHandle(null), 0);
+                    if (keyboardHook == IntPtr.Zero) {
+                        Emit(active.id, "keyboard-unavailable");
+                        Leave();
+                        return true;
+                    }
+                } else if (active.paste) RegisterShortcuts();
             } else if (!Move(dx, dy)) { Leave(); return true; }
             Emit(active.id, Position());
             return true;
         }
         if (active == null) return false;
         if (message == 0x20A || message == 0x20E) {
+            if (tracking) return true;
             int delta = (int)info.data >> 16;
             Emit(active.id, message == 0x20A ? "scroll 0 " + delta : "scroll " + delta + " 0");
             return true;
         }
         int button = (message-0x201)/3;
         if (message < 0x201 || button > 2 || (message-0x201)%3 > 1) return false;
-        Emit(active.id, "button " + button + ((message-0x201)%3 == 0 ? " 1" : " 0"));
+        bool down = (message-0x201)%3 == 0;
+        if (down) { EndDrag(); mouseButtons |= 1 << button; }
+        else mouseButtons &= ~(1 << button);
+        Emit(active.id, "button " + button + (down ? " 1" : " 0"));
         return true;
     }
     static IntPtr Handle(int code, IntPtr message, IntPtr data) {
         if (code >= 0 && Capture(message.ToInt32(), (MouseInfo)Marshal.PtrToStructure(data, typeof(MouseInfo))))
             return new IntPtr(1);
+        return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+    static int LogicalKey(int key) {
+        if (key >= 160 && key <= 165) return 16 + (key-160)/2; // left/right Shift, Ctrl, Alt
+        return key == 92 ? 91 : key;
+    }
+    static bool Held(int key) {
+        foreach (int physical in pressed) if (LogicalKey(physical) == key) return true;
+        return false;
+    }
+    static bool CaptureKey(int physical, bool down) {
+        int key = LogicalKey(physical);
+        bool modifier = key == 16 || key == 17 || key == 18 || key == 91;
+        if (!modifier && !ShortcutKey(key) && key != 123) return false;
+        if (down) {
+            bool alreadyHeld = Held(key);
+            pressed.Add(physical);
+            if (modifier && alreadyHeld) return true;
+            if (key == 86 && !alreadyHeld && Held(17) && !Held(16) && !Held(18) && !Held(91)) {
+                pasting = true;
+                Emit(active.id, "paste");
+            }
+            if (key == 86 && pasting) return true;
+        } else {
+            if (!pressed.Remove(physical)) return false;
+            if (modifier && Held(key)) return true;
+            if (key == 86 && pasting) { pasting = false; return true; }
+        }
+        Emit(active.id, "key " + key + (down ? " 1" : " 0"));
+        return true;
+    }
+    static IntPtr HandleKeyboard(int code, IntPtr message, IntPtr data) {
+        if (code >= 0 && !stopping && active != null && active.keyboard) {
+            int flags = Marshal.ReadInt32(data, 8);
+            if ((flags & 0x10) == 0) { // Ignore injected input.
+                int key = Marshal.ReadInt32(data);
+                bool down = (flags & 0x80) == 0;
+                if (key == 27 && down) { Leave(); return new IntPtr(1); }
+                if (CaptureKey(key, down)) return new IntPtr(1);
+            }
+        }
         return CallNextHookEx(IntPtr.Zero, code, message, data);
     }
     // Only reserve combinations with a corresponding Mac key in Control.swift.
@@ -308,6 +378,136 @@ public static class MouseSender {
         // Plain Ctrl+V must still wait for clipboard synchronization.
         Emit(active.id, id == 86 ? "paste" : "shortcut " + (id & 255) + " " + (id >> 8));
     }
+    // A Precision Touchpad reports contacts separately from ordinary mouse motion.
+    // Read them on the hook thread so a drag can never outlive its target screen.
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawDevice {
+        public ushort page, usage;
+        public uint flags;
+        public IntPtr window;
+    }
+    [StructLayout(LayoutKind.Explicit, Size=72)]
+    struct ValueCaps {
+        [FieldOffset(2)] public byte report;
+        [FieldOffset(6)] public ushort link;
+        [FieldOffset(40)] public int min;
+        [FieldOffset(44)] public int max;
+    }
+    [DllImport("user32.dll")] static extern IntPtr CreateWindowEx(int ex, string cls, string name, int style,
+        int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr window, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool RegisterRawInputDevices(ref RawDevice device, uint count, int size);
+    [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr input, uint cmd, IntPtr data, ref uint size, uint header);
+    [DllImport("user32.dll")] static extern uint GetRawInputDeviceInfo(IntPtr device, uint cmd, [Out] byte[] data, ref uint size);
+    [DllImport("hid.dll")] static extern int HidP_GetSpecificValueCaps(int type, ushort page, ushort link, ushort usage,
+        [Out] ValueCaps[] caps, ref ushort count, byte[] preparsed);
+    [DllImport("hid.dll")] static extern int HidP_GetUsageValue(int type, ushort page, ushort link, ushort usage,
+        out uint value, byte[] preparsed, IntPtr report, uint size);
+    [DllImport("hid.dll")] static extern int HidP_GetUsages(int type, ushort page, ushort link, [Out] ushort[] usages,
+        ref uint count, byte[] preparsed, IntPtr report, uint size);
+
+    static bool dragging, tracking;
+    static int lastX, lastY, mouseButtons;
+    static void EndDrag() {
+        if (dragging) Emit(active.id, "button 0 0");
+        dragging = tracking = false;
+    }
+    static void TouchFrame(int fingers, int x, int y) {
+        if (fingers != 3 || mouseButtons != 0) { EndDrag(); return; }
+        if (tracking) {
+            int dx = x-lastX, dy = y-lastY;
+            if (dx == 0 && dy == 0) return;
+            if (!dragging) {
+                if (dx*dx + dy*dy < 25) return; // Ignore taps and resting fingers.
+                Emit(active.id, "button 0 1");
+                dragging = true;
+            }
+            if (!Move(dx, dy)) { Leave(); return; }
+            Emit(active.id, Position());
+        }
+        tracking = true;
+        lastX = x;
+        lastY = y;
+    }
+
+    class Touchpad {
+        public IntPtr device;
+        byte[] descriptor;
+        ValueCaps[] slots = new ValueCaps[16];
+        ushort slotCount;
+        ushort[] usages = new ushort[16];
+        double scaleX, scaleY;
+        int remaining, fingers;
+        double x, y;
+
+        public bool Open(IntPtr handle) {
+            device = handle;
+            uint size = 0;
+            GetRawInputDeviceInfo(handle, 0x20000005, null, ref size); // RIDI_PREPARSEDDATA
+            if (size == 0 || size > 65536) return false;
+            descriptor = new byte[size];
+            if (GetRawInputDeviceInfo(handle, 0x20000005, descriptor, ref size) == uint.MaxValue) return false;
+            ushort count = (ushort)slots.Length;
+            if (HidP_GetSpecificValueCaps(0, 1, 0, 0x31, slots, ref count, descriptor) < 0 || count == 0) return false;
+            scaleY = 1200.0 / Math.Max(1, slots[0].max-slots[0].min);
+            slotCount = (ushort)slots.Length;
+            if (HidP_GetSpecificValueCaps(0, 1, 0, 0x30, slots, ref slotCount, descriptor) < 0 || slotCount == 0) return false;
+            scaleX = 1800.0 / Math.Max(1, slots[0].max-slots[0].min);
+            return true;
+        }
+        public void Reset() {
+            remaining = 0;
+            EndDrag();
+        }
+        public void Report(IntPtr report, uint size) {
+            uint contacts;
+            if (HidP_GetUsageValue(0, 13, 0, 0x54, out contacts, descriptor, report, size) < 0) return;
+            // Hybrid devices split a frame across reports. Only the first carries a count.
+            if (contacts != 0) {
+                remaining = (int)contacts;
+                fingers = 0;
+                x = y = 0;
+            }
+            if (remaining <= 0 || remaining > 16) { Reset(); return; }
+            for (int i = 0; i < slotCount && remaining > 0; i++) {
+                if (slots[i].report != 0 && slots[i].report != Marshal.ReadByte(report)) continue;
+                ushort link = slots[i].link;
+                uint count = (uint)usages.Length;
+                if (HidP_GetUsages(0, 13, link, usages, ref count, descriptor, report, size) < 0) { Reset(); return; }
+                remaining--;
+                if (Array.IndexOf(usages, (ushort)0x42, 0, (int)count) < 0) continue; // Tip switch off
+                uint px, py;
+                if (HidP_GetUsageValue(0, 1, link, 0x30, out px, descriptor, report, size) < 0 ||
+                    HidP_GetUsageValue(0, 1, link, 0x31, out py, descriptor, report, size) < 0) { Reset(); return; }
+                fingers++;
+                x += px;
+                y += py;
+            }
+            if (remaining == 0) TouchFrame(fingers, (int)(x*scaleX/3), (int)(y*scaleY/3));
+        }
+    }
+    static Touchpad pad;
+    static void ReadTouchpad(IntPtr input) {
+        uint header = (uint)(8 + 2*IntPtr.Size), bytes = 0;
+        GetRawInputData(input, 0x10000003, IntPtr.Zero, ref bytes, header); // RID_INPUT
+        if (bytes <= header+8 || bytes > 65536) return;
+        IntPtr data = Marshal.AllocHGlobal((int)bytes);
+        try {
+            if (GetRawInputData(input, 0x10000003, data, ref bytes, header) != bytes || Marshal.ReadInt32(data) != 2) return;
+            IntPtr device = Marshal.ReadIntPtr(data, 8);
+            if (pad == null || pad.device != device) {
+                EndDrag();
+                pad = new Touchpad();
+                if (!pad.Open(device)) { pad = null; return; }
+            }
+            int size = Marshal.ReadInt32(data, (int)header), count = Marshal.ReadInt32(data, (int)header+4);
+            if (size <= 0 || count <= 0 || (long)size*count > bytes-header-8) return;
+            for (int i = 0; i < count && active != null; i++)
+                pad.Report(IntPtr.Add(data, (int)header+8+i*size), (uint)size);
+        } finally { Marshal.FreeHGlobal(data); }
+    }
+
     static void RefreshMonitors() {
         monitors.Clear();
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero,
@@ -320,7 +520,12 @@ public static class MouseSender {
         if (hook == IntPtr.Zero) throw new Exception("Cannot capture the Windows mouse.");
         UIntPtr timer = SetTimer(IntPtr.Zero, UIntPtr.Zero, 16, IntPtr.Zero);
         IntPtr msg = Marshal.AllocHGlobal(64);
+        IntPtr window = CreateWindowEx(0, "STATIC", null, 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         try {
+            // Message-only window, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, digitizer / touchpad.
+            RawDevice device = new RawDevice { page = 13, usage = 5, flags = 0x2100, window = window };
+            if (window == IntPtr.Zero || !RegisterRawInputDevices(ref device, 1, Marshal.SizeOf(typeof(RawDevice))))
+                Console.Error.WriteLine("Three-finger drag unavailable. Cannot register the Windows touchpad.");
             if (timer == UIntPtr.Zero) throw new Exception("Cannot start the Windows mouse timer.");
             ThreadPool.QueueUserWorkItem(delegate {
                 try {
@@ -334,16 +539,23 @@ public static class MouseSender {
             });
             int ticks = 0;
             while (!stopping && GetMessage(msg, IntPtr.Zero, 0, 0) > 0) {
-                if (Marshal.ReadInt32(msg, IntPtr.Size) == 0x0312) // WM_HOTKEY
-                    HandleHotKey(Marshal.ReadIntPtr(msg, 2 * IntPtr.Size).ToInt32());
+                int message = Marshal.ReadInt32(msg, IntPtr.Size);
+                IntPtr w = Marshal.ReadIntPtr(msg, 2*IntPtr.Size), l = Marshal.ReadIntPtr(msg, 3*IntPtr.Size);
+                if (message == 0x0312) HandleHotKey(w.ToInt32());
+                if (message == 0x00FF) { // WM_INPUT
+                    if (active != null) ReadTouchpad(l);
+                    DefWindowProc(window, message, w, l);
+                }
+                if (message == 0x00FE && pad != null && pad.device == l) { pad.Reset(); pad = null; }
                 string line;
                 while (commands.TryDequeue(out line)) Configure(line);
                 if (active != null && GetAsyncKeyState(27) < 0) Leave();
-                if (++ticks % 60 == 0) RefreshMonitors();
+                if (message == 0x0113 && ++ticks % 60 == 0) RefreshMonitors();
             }
         } finally {
             UnhookWindowsHookEx(hook);
             KillTimer(IntPtr.Zero, timer);
+            if (window != IntPtr.Zero) DestroyWindow(window);
             Marshal.FreeHGlobal(msg);
             Leave();
             output.CompleteAdding();
@@ -403,7 +615,18 @@ public static class MouseSender {
         if (!output.TryTake(out line) || line != "6 paste" ||
             !output.TryTake(out line) || line != "6 shortcut 90 0" ||
             !output.TryTake(out line) || line != "6 shortcut 90 1" || output.Count != 0) throw new Exception("Shortcut routing");
-        Console.WriteLine("PASS: Windows three-monitor edges, shared routing, shortcuts and return (simulated)");
+        Configure("add 7 right right2 1921 1081 paste shortcuts keyboard");
+        if (!Enter(new Point(1919,810),1,0) || !active.keyboard || active.id != "7") throw new Exception("Keyboard target");
+        CaptureKey(160, true); CaptureKey(161, true); CaptureKey(160, false);
+        CaptureKey(65, true); CaptureKey(65, true); CaptureKey(65, false); CaptureKey(161, false);
+        CaptureKey(162, true); CaptureKey(86, true); CaptureKey(86, true); CaptureKey(162, false); CaptureKey(86, false);
+        TouchFrame(3, 100, 300); TouchFrame(3, 102, 301); TouchFrame(0, 0, 0);
+        TouchFrame(3, 100, 300); TouchFrame(3, 120, 290); TouchFrame(3, 141, 310); TouchFrame(2, 141, 310);
+        foreach (string expected in new string[] { "ready", "key 16 1", "key 65 1", "key 65 1", "key 65 0",
+            "key 16 0", "key 17 1", "paste", "key 17 0", "button 0 1", "move 23 530", "move 44 550", "button 0 0" })
+            if (!output.TryTake(out line) || line != "7 " + expected) throw new Exception("Expected " + expected + ", got " + line);
+        if (output.Count != 0 || pressed.Count != 0 || pasting || dragging) throw new Exception("Stuck input");
+        Console.WriteLine("PASS: Windows monitor routing, shortcuts, typing, paste and three-finger drag (simulated)");
     }
 }
 '@

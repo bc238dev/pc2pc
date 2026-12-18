@@ -171,6 +171,12 @@ final class MouseReceiver {
     let bounds: CGRect
     var point: CGPoint
     var held = Set<Int>()
+    var heldKeys = Set<Int>()
+    var flags = CGEventFlags()
+    // PC Ctrl → Command, Windows → Control, Alt → Option.
+    let modifierKeys: [Int: (CGKeyCode, CGEventFlags)] = [
+        16: (56, .maskShift), 17: (55, .maskCommand), 18: (58, .maskAlternate), 91: (59, .maskControl)
+    ]
     var lastClick: (button: Int, point: CGPoint, time: TimeInterval)?
     var clicks = 0
     let post: (CGEvent) -> Void
@@ -185,6 +191,7 @@ final class MouseReceiver {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
                                   mouseButton: [.left, .right, .center][button]) else { return }
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        event.flags.formUnion(flags)
         post(event)
     }
 
@@ -205,7 +212,25 @@ final class MouseReceiver {
 
     func release() {
         for index in held { button(index, false) }
+        for key in heldKeys where modifierKeys[key] == nil { keyboard(key, false) }
+        for key in heldKeys { keyboard(key, false) }
         lastClick = nil
+    }
+
+    func keyboard(_ key: Int, _ down: Bool) {
+        let modifier = modifierKeys[key]
+        let wasDown = heldKeys.contains(key)
+        guard down || wasDown, let code = modifier?.0 ?? macKeys[key],
+              let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { return }
+        if down { heldKeys.insert(key) } else { heldKeys.remove(key) }
+        if let (_, flag) = modifier {
+            if down { flags.insert(flag) } else { flags.remove(flag) }
+            event.type = .flagsChanged
+        } else if down && wasDown {
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        }
+        event.flags = flags
+        post(event)
     }
 
     func shortcut(_ key: Int, shift: Bool) {
@@ -224,6 +249,8 @@ final class MouseReceiver {
         let args = line.split(separator: " ")
         guard args.count == 3, let a = Int(args[1]), let b = Int(args[2]) else { return }
         switch args[0] {
+        case "key" where (0...1).contains(b):
+            keyboard(a, b == 1)
         case "shortcut" where (0...1).contains(b):
             shortcut(a, shift: b == 1)
         case "move" where (0..<Int(bounds.width)).contains(a) && (0..<Int(bounds.height)).contains(b):
@@ -238,6 +265,7 @@ final class MouseReceiver {
             if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                                    wheel1: Int32(b / 3), wheel2: Int32(-a / 3), wheel3: 0) {
                 event.location = point
+                event.flags.formUnion(flags)
                 post(event)
             }
         default: break
@@ -253,7 +281,7 @@ if CommandLine.arguments.dropFirst().first == "--receive-mouse" {
     }
     let bounds = CGDisplayBounds(CGMainDisplayID())
     let receiver = MouseReceiver(bounds) { $0.post(tap: .cghidEventTap) }
-    print("screen \(Int(bounds.width)) \(Int(bounds.height)) paste shortcuts")
+    print("screen \(Int(bounds.width)) \(Int(bounds.height)) paste shortcuts keyboard")
     fflush(stdout)
     while let line = readLine() { receiver.apply(line) }
     receiver.release()
@@ -291,7 +319,7 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
     var posted = [CGEvent]()
     let receiver = MouseReceiver(bounds) { posted.append($0) }
     for command in ["move 799 300", "button 0 1", "move 500 200", "button 0 0", "scroll 0 120",
-                    "button 1 1", "release", "move 800 0", "key 65 1", "paste"] {
+                    "button 1 1", "release", "move 800 0", "key 999 1", "paste"] {
         receiver.apply(command)
     }
     receiver.release()
@@ -302,6 +330,17 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
     }
     precondition(posted[0].location == CGPoint(x: 799, y: 300))
     precondition(posted[6].location == CGPoint(x: 500, y: 200))
+    posted.removeAll()
+    for line in ["key 16 1", "key 65 1", "key 65 1", "key 65 0", "key 16 0", "key 17 1",
+                 "button 0 1", "move 510 230", "key 90 1", "release", "key 90 0"] {
+        receiver.apply(line)
+    }
+    precondition(posted.map { $0.type } == [.flagsChanged, .keyDown, .keyDown, .keyUp, .flagsChanged,
+        .flagsChanged, .leftMouseDown, .leftMouseDragged, .keyDown, .leftMouseUp, .keyUp, .flagsChanged])
+    precondition(posted[1].flags == .maskShift && posted[1].getIntegerValueField(.keyboardEventKeycode) == 0)
+    precondition(posted[2].getIntegerValueField(.keyboardEventAutorepeat) == 1)
+    precondition(posted[7].flags.contains(.maskCommand) && posted[8].flags == .maskCommand)
+    precondition(receiver.flags.isEmpty && receiver.heldKeys.isEmpty && receiver.held.isEmpty)
     for shift in [0, 1] {
         posted.removeAll()
         receiver.apply("shortcut 90 \(shift)")
@@ -311,7 +350,7 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
             precondition(event.getIntegerValueField(.keyboardEventKeycode) == 6)
         }
     }
-    print("PASS: Mac mouse receive, drag, scroll, release, Command+V, Command+Z and Shift+Command+Z")
+    print("PASS: Mac typing, repeat, modifiers, drag, scroll, release, paste and shortcuts")
     print("PASS: all four screen edges and shared edge routing")
     exit(0)
 }

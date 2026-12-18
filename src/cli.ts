@@ -24,7 +24,7 @@ let help = `${pkg.name} — share clipboards, mouse and keyboard
 Enter the same passphrase (5–12 characters) on all computers once.
 New copies sync to all connected clients. Each connection needs a unique side name.
 The pairing key is saved after a successful connection.
-Windows servers share the mouse and map Ctrl shortcuts to Command on Mac clients.
+Windows servers share mouse and keyboard with Mac clients. Ctrl maps to Command.
 Mac servers share mouse and keyboard with Windows and opted-in Linux clients.
 
   --side <name>       Client position: left (default), right, top, bottom, left2, etc.
