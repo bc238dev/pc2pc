@@ -3,16 +3,29 @@ import { createInterface } from "node:readline"
 import { nativeCommand } from "./native.ts"
 import type { SecureChannel } from "./secure-channel.ts"
 
-export function controlMode(edge?: string, allow?: boolean, platform = process.platform): "send" | "receive" | undefined {
+export function controlMode(
+  mode: string,
+  options: { control?: string; "allow-control"?: boolean; "clipboard-only"?: boolean },
+  platform = process.platform,
+): { role?: "send" | "receive"; edge?: string } {
+  let edge = options.control
+  let allow = options["allow-control"]
+  if (options["clipboard-only"]) {
+    if (edge !== undefined || allow) throw new Error("Remove control flags when using --clipboard-only.")
+    return {}
+  }
+  if (platform === "darwin" && mode === "listen") edge ??= "left"
+  if (platform === "win32" && mode === "connect") allow = true
   if (edge !== undefined) {
     if (platform !== "darwin" || allow || !["left", "right", "top", "bottom"].includes(edge))
       throw new Error("Use --control left|right|top|bottom on the Mac only.")
-    return "send"
+    return { role: "send", edge }
   }
   if (allow) {
     if (platform !== "win32") throw new Error("Use --allow-control on Windows only.")
-    return "receive"
+    return { role: "receive" }
   }
+  return {}
 }
 
 // Only forward a single numeric command to the input helper. Never forward peer

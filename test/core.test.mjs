@@ -70,13 +70,22 @@ test("authenticated encrypted messages travel in both directions", async (t) => 
   b.send({ type: "reply" })
   assert.equal((await reverse)[0].type, "reply")
 })
-test("control is opt-in, platform-specific and rejects malformed commands", () => {
-  assert.equal(controlMode(), undefined)
-  assert.equal(controlMode("right", false, "darwin"), "send")
-  assert.equal(controlMode(undefined, true, "win32"), "receive")
-  assert.throws(() => controlMode("right", false, "win32"))
-  assert.throws(() => controlMode("up", false, "darwin"))
-  assert.throws(() => controlMode(undefined, true, "darwin"))
+test("Mac servers default to left and Windows clients accept control", () => {
+  assert.deepEqual(controlMode("listen", {}, "darwin"), { role: "send", edge: "left" })
+  assert.deepEqual(controlMode("connect", {}, "win32"), { role: "receive" })
+  assert.deepEqual(controlMode("listen", { control: "right" }, "darwin"), { role: "send", edge: "right" })
+  assert.deepEqual(controlMode("connect", { "allow-control": true }, "win32"), { role: "receive" })
+  assert.deepEqual(controlMode("listen", {}, "win32"), {})
+  assert.deepEqual(controlMode("connect", {}, "darwin"), {})
+  assert.deepEqual(controlMode("connect", {}, "linux"), {})
+  assert.deepEqual(controlMode("listen", { "clipboard-only": true }, "darwin"), {})
+  assert.deepEqual(controlMode("connect", { "clipboard-only": true }, "win32"), {})
+  assert.throws(() => controlMode("listen", { control: "right" }, "win32"))
+  assert.throws(() => controlMode("listen", { control: "up" }, "darwin"))
+  assert.throws(() => controlMode("connect", { "allow-control": true }, "darwin"))
+  assert.throws(() => controlMode("listen", { control: "left", "clipboard-only": true }, "darwin"))
+})
+test("control rejects malformed commands", () => {
   for (let event of ["button 3 1", "move 1 2\nkey 17 1", "key 1 2", "scroll 1 -", "screen 1 2"])
     assert.equal(validInput(event), false)
 })
@@ -89,7 +98,9 @@ test("clipboard-only peers reject input", async (t) => {
 })
 test("authenticated control coexists with clipboard frames and closes both helpers", async (t) => {
   let folder = temporary(t)
-  let { a, b } = await pair(t, undefined, "receive", "send")
+  let mac = controlMode("listen", {}, "darwin")
+  let win = controlMode("connect", {}, "win32")
+  let { a, b } = await pair(t, undefined, win.role, mac.role)
   let [client, server] = await Promise.all([once(a, "ready"), once(b, "ready")])
   assert.deepEqual([client, server], [["send"], ["receive"]])
   let fake = (name, script) => [process.execPath, "-e", `
@@ -99,7 +110,7 @@ test("authenticated control coexists with clipboard frames and closes both helpe
     process.stdin.resume()
     ${script}
   `, path.join(folder, name)]
-  startControl(b, "left", fake("mac", `
+  startControl(b, mac.edge, fake("mac", `
     fs.writeFileSync(file, process.argv.slice(2).join(" ") + " ")
     console.log("move 17 33\\nbutton 0 1\\nkey 65 1\\nscroll 0 -120\\nrelease")
   `))

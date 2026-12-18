@@ -14,16 +14,18 @@ import { ClipboardSession } from "./session.ts"
 import { DEFAULT_LIMIT } from "./transfer.ts"
 import { controlMode, startControl } from "./control.ts"
 
-let help = `${pkg.name} — share new clipboard copies in both directions
+let help = `${pkg.name} — share clipboards and control Windows from a Mac
 
   pc2pc [listen] [--bind <local-IP>]
   pc2pc connect <host>
 
 Enter the same passphrase (5–12 characters) on both computers once.
 The pairing key is saved after a successful connection.
+Windows clients allow the paired Mac server to control their mouse and keyboard.
 
-  --control <edge>    Mac controls Windows across left, right, top or bottom
-  --allow-control     Windows accepts mouse and keyboard from the paired Mac
+  --control <edge>    Mac screen edge: left (default), right, top or bottom
+  --allow-control     Accept control on Windows (automatic with connect)
+  --clipboard-only    Disable mouse and keyboard sharing
   --reset             Prompt again and replace the saved key after pairing
   PC2PC_PASSPHRASE    Environment override for unattended use
 
@@ -62,6 +64,7 @@ async function main() {
       reset: { type: "boolean" },
       control: { type: "string" },
       "allow-control": { type: "boolean" },
+      "clipboard-only": { type: "boolean" },
       port: { type: "string", default: "29810" },
       bind: { type: "string" },
       "limit-mib": { type: "string", default: String(DEFAULT_LIMIT / 1024 / 1024) },
@@ -83,7 +86,7 @@ async function main() {
   if (!Number.isInteger(port) || port < 1 || port > 65535 || !Number.isSafeInteger(limit) || limit <= 0) {
     throw new Error("Invalid port or size limit.")
   }
-  let control = controlMode(values.control, values["allow-control"])
+  let { role: control, edge } = controlMode(mode, values)
   let passphrase = process.env.PC2PC_PASSPHRASE
   delete process.env.PC2PC_PASSPHRASE
   let { key, onPaired } = await pairingCredentials({ reset: values.reset, passphrase })
@@ -105,9 +108,9 @@ async function main() {
     active = channel
     active.once("ready", (peerControl) => {
       if (control && peerControl === (control === "send" ? "receive" : "send"))
-        startControl(channel, values.control)
+        startControl(channel, edge)
       else if (control || peerControl)
-        console.warn("Clipboard only. Update both computers and use --control <edge> on Mac and --allow-control on Windows.")
+        console.log("Clipboard only. Mouse and keyboard sharing is disabled or unsupported by one peer.")
       onPaired?.()
       onPaired = undefined
     })
