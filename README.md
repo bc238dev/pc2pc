@@ -18,7 +18,9 @@ Enter the same passphrase (5–12 characters) on both. After **Paired**, copy an
 
 **All new copies sync automatically, including passwords.** Use trusted computers. Press Ctrl+C to stop. To reconnect, repeat the connect command.
 
+While controlling Windows or Linux from a Mac, **Command** acts as **Ctrl** for all shortcuts, including Cmd+Z for undo and Cmd+C for copy. It no longer sends the Windows or Super key. Press Esc to return to the Mac.
 
+Windows clients accept control by default. Linux control uses Node’s experimental `node:ffi` with the system GIO library (`libgio-2.0.so.0`) and requires the RemoteDesktop and ScreenCast portals. Run `pc2pc connect <host> --allow-control`, select a monitor and allow keyboard and pointer access. The portal supplies the monitor dimensions. pc2pc does not transmit screen images.
 
 Run `pc2pc -v` or `pc2pc --version` for the version and host OS, `pc2pc --help` for options, `npm test` for tests, or `npm run build` for a standalone `dist` folder. Keep its files together.
 

@@ -65,16 +65,17 @@ func send(_ line: String) {
 
 final class Controller {
     var crossing: Crossing
-    var active = false
+    var parkedCursor: CGPoint?
     var held = Set<Int>()
     var tap: CFMachPort?
     init(_ crossing: Crossing) { self.crossing = crossing }
 
     func leave() {
-        guard active else { return }
-        active = false
+        guard parkedCursor != nil else { return }
+        parkedCursor = nil
         held.removeAll()
         CGWarpMouseCursorPosition(crossing.restore(CGDisplayBounds(CGMainDisplayID())))
+        CGAssociateMouseAndMouseCursorPosition(1)
         CGDisplayShowCursor(CGMainDisplayID())
         send("release")
     }
@@ -87,17 +88,22 @@ final class Controller {
         }
         let dx = Int(event.getIntegerValueField(.mouseEventDeltaX))
         let dy = Int(event.getIntegerValueField(.mouseEventDeltaY))
-        if !active {
+        guard let parkedCursor else {
             guard type == .mouseMoved, modifiers.allSatisfy({ !event.flags.contains($0.0) }),
                   crossing.enter(event.location, CGDisplayBounds(CGMainDisplayID()), dx, dy) else { return original }
-            active = true
+            self.parkedCursor = event.location
+            // Keep receiving relative movement without moving the Mac cursor.
+            CGAssociateMouseAndMouseCursorPosition(0)
             CGDisplayHideCursor(CGMainDisplayID())
             send(crossing.position)
             return nil
         }
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            if crossing.move(dx, dy) { send(crossing.position) } else { leave() }
+            guard crossing.move(dx, dy) else { leave(); return nil }
+            // Background helpers can lose cursor disassociation.
+            if event.location != parkedCursor { CGWarpMouseCursorPosition(parkedCursor) }
+            send(crossing.position)
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
             let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
@@ -134,7 +140,10 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
         let point = CGPoint(x: x, y: y)
         precondition(!c.enter(point, bounds, -dx, -dy))
         precondition(c.enter(point, bounds, dx, dy) && c.position == start)
-        precondition(c.move(80 * dx, 80 * dy) && !c.move(-84 * dx, -84 * dy))
+        precondition(c.move(80 * dx, 80 * dy))
+        precondition(c.move(-80 * dx, -80 * dy) && c.position == start)
+        precondition(c.move(-3 * dx, -3 * dy) && c.depth == 0)
+        precondition(!c.move(-dx, -dy))
         precondition(bounds.contains(c.restore(bounds)))
     }
     print("PASS: all four screen edges")

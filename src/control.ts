@@ -3,6 +3,8 @@ import { createInterface } from "node:readline"
 import { nativeCommand } from "./native.ts"
 import type { SecureChannel } from "./secure-channel.ts"
 
+let opposite = new Map([["left", "right"], ["right", "left"], ["top", "bottom"], ["bottom", "top"]])
+
 export function controlMode(
   mode: string,
   options: { control?: string; "allow-control"?: boolean; "clipboard-only"?: boolean },
@@ -17,12 +19,12 @@ export function controlMode(
   if (platform === "darwin" && mode === "listen") edge ??= "left"
   if (platform === "win32" && mode === "connect") allow = true
   if (edge !== undefined) {
-    if (platform !== "darwin" || allow || !["left", "right", "top", "bottom"].includes(edge))
+    if (platform !== "darwin" || allow || !opposite.has(edge))
       throw new Error("Use --control left|right|top|bottom on the Mac only.")
     return { role: "send", edge }
   }
   if (allow) {
-    if (platform !== "win32") throw new Error("Use --allow-control on Windows only.")
+    if (platform !== "win32" && platform !== "linux") throw new Error("Use --allow-control on Windows or Linux.")
     return { role: "receive" }
   }
   return {}
@@ -34,10 +36,42 @@ export function validInput(event: string) {
   return /^(move \d{1,5} \d{1,5}|button [012] [01]|key \d{1,3} [01]|scroll -?\d{1,6} -?\d{1,6}|release)$/.test(event)
 }
 
+// Command and Control share one remote Ctrl key. Release it only when both are up.
+export function macShortcuts(send: (event: string) => void) {
+  let command = false
+  let control = false
+  return (event: string) => {
+    if (event === "release") command = control = false
+    let wasDown = command || control
+    if (event === "key 91 1" || event === "key 91 0") command = event.endsWith("1")
+    else if (event === "key 17 1" || event === "key 17 0") control = event.endsWith("1")
+    else return send(event)
+    let down = command || control
+    if (down !== wasDown) send(down ? "key 17 1" : "key 17 0")
+  }
+}
+
 export function startControl(channel: SecureChannel, edge?: string, command = nativeCommand(process.platform, true)) {
   let helper: ReturnType<typeof spawn> | undefined
   let closed = false
+  let onReceiver = false
+  let receiverIsClient = edge ? !channel.isClient : channel.isClient
+  // The configured edge is relative to the Mac, which can itself be the client.
+  let clientSide = edge && channel.isClient ? opposite.get(edge) : edge
+  function logCrossing(event: string, side?: unknown) {
+    if (!onReceiver && event.startsWith("move ")) onReceiver = true
+    else if (onReceiver && event === "release") onReceiver = false
+    else return
+    let destination = onReceiver === receiverIsClient ? "client" : "server"
+    let location = destination === "client" && typeof side === "string" && opposite.has(side) ? side : undefined
+    console.log(`[${new Date().toLocaleString()}] In ${destination}${location ? ` (${location})` : ""}`)
+    return location
+  }
   let lastPing = Date.now()
+  let forward = macShortcuts((event) => {
+    let side = edge ? logCrossing(event, clientSide) : undefined
+    channel.send({ type: "control", event, clientSide: side })
+  })
   let heartbeat = setInterval(() => {
     if (channel.socket.destroyed) return
     if (Date.now() - lastPing > 10000) return channel.fail(new Error("Remote control timed out."))
@@ -46,7 +80,7 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
   channel.once("close", () => {
     closed = true
     clearInterval(heartbeat)
-    // EOF restores the Mac cursor and releases held buttons/keys on Windows.
+    // EOF restores the Mac cursor and releases held buttons/keys on the receiver.
     helper?.stdin?.end()
   })
   function launch(args: string[]) {
@@ -65,11 +99,11 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
         console.log(`Control enabled. Move past the ${edge} edge. Press Esc to return.`)
         return
       }
-      channel.send({ type: "control", event })
+      forward(event)
     })
     if (!edge) console.log("Allowing the paired Mac to control this desktop. Press Ctrl+C here to stop.")
   }
-  channel.on("control", (event: unknown) => {
+  channel.on("control", (event: unknown, side: unknown) => {
     if (event === "ping") {
       lastPing = Date.now()
       return
@@ -78,8 +112,9 @@ export function startControl(channel: SecureChannel, edge?: string, command = na
       if (edge && !helper && /^screen [1-9]\d{0,4} [1-9]\d{0,4}$/.test(event))
         return launch([edge, ...event.split(" ").slice(1)])
       if (!edge && helper && validInput(event)) {
-        if (helper.stdin!.writableLength > 65536) throw new Error("Windows input helper is unresponsive.")
+        if (helper.stdin!.writableLength > 65536) throw new Error("Remote input helper is unresponsive.")
         helper.stdin!.write(event + "\n")
+        logCrossing(event, side)
         return
       }
     }

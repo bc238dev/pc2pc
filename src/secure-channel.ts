@@ -14,6 +14,7 @@ export function parseKey(value: string) {
 // AEAD sequence numbers reject reordering/replays; the role byte blocks reflection.
 export class SecureChannel extends EventEmitter {
   socket: Socket
+  readonly isClient: boolean
   private key: Buffer
   private hello: Buffer
   private txSequence = 0n
@@ -30,6 +31,7 @@ export class SecureChannel extends EventEmitter {
   constructor(socket: Socket, key: Buffer, initiator: boolean, control?: "send" | "receive") {
     super()
     this.socket = socket
+    this.isClient = initiator
     this.control = control
     this.hello = Buffer.concat([MAGIC, Buffer.from([initiator ? 1 : 0]), randomBytes(32)])
     this.key = key
@@ -117,7 +119,7 @@ export class SecureChannel extends EventEmitter {
         this.socket.setTimeout(0)
         this.emit("ready", message.control)
       } else if (message.type === "control") {
-        if (!this.emit("control", message.event)) throw new Error("Remote control is disabled.")
+        if (!this.emit("control", message.event, message.clientSide)) throw new Error("Remote control is disabled.")
       } else this.emit("message", message)
     }
   }

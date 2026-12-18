@@ -17,6 +17,10 @@ export function nativeCommand(platform = process.platform, control = false): [st
   let root = compiled ? path.dirname(process.execPath) : path.dirname(import.meta.dirname)
   let helper = (directory: string, name: string) => path.join(root, compiled ? "" : directory, name)
   if (platform === "darwin") return [helper("build", control ? "pc2pc-control" : "pc2pc-bridge-clipboard")]
+  if (platform === "linux" && control) {
+    let entry = compiled ? [] : [path.join(root, "src", "cli" + path.extname(import.meta.filename))]
+    return [process.execPath, ...entry, "--linux-control-helper"]
+  }
   if (platform === "win32")
     return [
       "powershell.exe",

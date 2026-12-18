@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto"
 import { SecureChannel, parseKey } from "../src/secure-channel.ts"
 import { Receiver, prepareFiles, prepareContent, sendBundle, safeRelative } from "../src/transfer.ts"
 import { ClipboardSession } from "../src/session.ts"
-import { controlMode, startControl, validInput } from "../src/control.ts"
+import { controlMode, macShortcuts, startControl, validInput } from "../src/control.ts"
 
 function temporary(t) {
   let root = fs.mkdtempSync(path.join(os.tmpdir(), "pc2pc-bridge-test-"))
@@ -78,12 +78,30 @@ test("Mac servers default to left and Windows clients accept control", () => {
   assert.deepEqual(controlMode("listen", {}, "win32"), {})
   assert.deepEqual(controlMode("connect", {}, "darwin"), {})
   assert.deepEqual(controlMode("connect", {}, "linux"), {})
+  assert.deepEqual(controlMode("connect", { "allow-control": true }, "linux"), { role: "receive" })
   assert.deepEqual(controlMode("listen", { "clipboard-only": true }, "darwin"), {})
   assert.deepEqual(controlMode("connect", { "clipboard-only": true }, "win32"), {})
   assert.throws(() => controlMode("listen", { control: "right" }, "win32"))
   assert.throws(() => controlMode("listen", { control: "up" }, "darwin"))
   assert.throws(() => controlMode("connect", { "allow-control": true }, "darwin"))
   assert.throws(() => controlMode("listen", { control: "left", "clipboard-only": true }, "darwin"))
+})
+test("Mac Command and Control share remote Ctrl across shortcuts and releases", () => {
+  let translate = (...events) => {
+    let sent = []
+    events.forEach(macShortcuts((event) => sent.push(event)))
+    return sent
+  }
+  let cmd = "key 91 1", cmdUp = "key 91 0", ctrl = "key 17 1", ctrlUp = "key 17 0"
+  for (let letter of "ZCVAX") {
+    let key = "key " + letter.charCodeAt(0)
+    let tap = [key + " 1", key + " 0"]
+    assert.deepEqual(translate(cmd, ...tap, cmdUp), [ctrl, ...tap, ctrlUp])
+  }
+  let copy = ["key 67 1", "key 67 0"]
+  assert.deepEqual(translate(ctrl, cmd, ctrlUp, ...copy, cmdUp), [ctrl, ...copy, ctrlUp])
+  assert.deepEqual(translate(cmd, ctrl, cmdUp, ...copy, ctrlUp), [ctrl, ...copy, ctrlUp])
+  assert.deepEqual(translate(cmd, "release", cmd, cmdUp), [ctrl, "release", ctrl, ctrlUp])
 })
 test("control rejects malformed commands", () => {
   for (let event of ["button 3 1", "move 1 2\nkey 17 1", "key 1 2", "scroll 1 -", "screen 1 2"])
@@ -110,9 +128,10 @@ test("authenticated control coexists with clipboard frames and closes both helpe
     process.stdin.resume()
     ${script}
   `, path.join(folder, name)]
+  let log = t.mock.method(console, "log", () => {})
   startControl(b, mac.edge, fake("mac", `
     fs.writeFileSync(file, process.argv.slice(2).join(" ") + " ")
-    console.log("move 17 33\\nbutton 0 1\\nkey 65 1\\nscroll 0 -120\\nrelease")
+    console.log("move 17 33\\nmove 18 33\\nbutton 0 1\\nkey 65 1\\nscroll 0 -120\\nrelease")
   `))
   startControl(a, undefined, fake("win", `
     process.stdin.on("data", chunk => fs.appendFileSync(file, chunk))
@@ -129,7 +148,10 @@ test("authenticated control coexists with clipboard frames and closes both helpe
   b.close()
   await until(() => read("mac").endsWith("closed") && read("win").endsWith("closed"))
   assert.equal(read("mac"), "left 1920 1080 closed")
-  assert.equal(read("win"), "move 17 33\nbutton 0 1\nkey 65 1\nscroll 0 -120\nrelease\nclosed")
+  assert.equal(read("win"), "move 17 33\nmove 18 33\nbutton 0 1\nkey 65 1\nscroll 0 -120\nrelease\nclosed")
+  let crossings = log.mock.calls.map(call => call.arguments[0]).filter(line => line.includes(" In "))
+  assert.deepEqual(crossings.map(line => line.replace(/^\[.+\] /, "")),
+    ["In client (left)", "In server", "In client (left)", "In server"])
 })
 test("incorrect pairing key cannot authenticate", async (t) => {
   let { a, b } = await pair(t, randomBytes(32))
@@ -259,8 +281,9 @@ test("two real TCP sessions synchronize new copies without echoing or publishing
   let left = new FakeClipboard(),
     right = new FakeClipboard()
   let root = temporary(t)
-  let sa = new ClipboardSession(a, left, { cache: path.join(root, "a"), log() {} })
-  let sb = new ClipboardSession(b, right, { cache: path.join(root, "b"), log() {} })
+  let leftLog = [], rightLog = []
+  let sa = new ClipboardSession(a, left, { cache: path.join(root, "a"), log: (line) => leftLog.push(line) })
+  let sb = new ClipboardSession(b, right, { cache: path.join(root, "b"), log: (line) => rightLog.push(line) })
   t.after(() => {
     sa.close()
     sb.close()
@@ -276,6 +299,24 @@ test("two real TCP sessions synchronize new copies without echoing or publishing
   right.copy({ kind: "text", text: "Return trip" })
   await until(() => left.content.text === "Return trip")
   assert.equal(left.writes, 1)
+  assert.doesNotMatch([...leftLog, ...rightLog].join("\n"), /text\.txt|Return trip|Across the wire/)
+
+  let file = path.join(root, "photo.jpg"), folder = path.join(root, "Album")
+  fs.writeFileSync(file, "photo")
+  fs.mkdirSync(folder)
+  fs.writeFileSync(path.join(folder, "nested.jpg"), "nested")
+  left.copy({ kind: "files", paths: [file, folder] })
+  await sa.poll()
+  await until(() => right.content.kind === "files")
+  assert.ok(leftLog.some((line) => line.startsWith("Sending files (photo.jpg, Album):")))
+  assert.ok(rightLog.includes("Receiving files (photo.jpg, Album)…"))
+
+  right.copy({ kind: "image", data: "YWJj" })
+  await sb.poll()
+  await until(() => left.content.kind === "image")
+  let name = path.basename(left.content.paths[0])
+  assert.ok(rightLog.some((line) => line.startsWith(`Sending image (${name}):`)))
+  assert.ok(leftLog.includes(`Receiving image (${name})…`))
 })
 
 test("a new local copy during receipt is preserved", async (t) => {

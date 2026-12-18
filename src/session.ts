@@ -2,8 +2,16 @@ import fs from "node:fs"
 import { randomUUID } from "node:crypto"
 import { Receiver, prepareContent, sendBundle } from "./transfer.ts"
 
-import type { Clipboard, Content, Message } from "./types.ts"
+import type { Clipboard, Content, Message, Offer } from "./types.ts"
 import type { SecureChannel } from "./secure-channel.ts"
+
+function transferLabel({ kind, entries }: Pick<Offer, "kind" | "entries">) {
+  if (kind === "text") return kind
+  let names = entries
+    .filter((entry) => !entry.path.includes("/"))
+    .map((entry) => entry.path.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, "�"))
+  return `${kind} (${names.join(", ")})`
+}
 
 export class ClipboardSession {
   private channel: SecureChannel
@@ -84,7 +92,7 @@ export class ClipboardSession {
       let generation = this.generation
       try {
         let bundle = prepareContent(snapshot, this.limit)
-        this.log(`Sending ${bundle.kind}: ${(bundle.total / 1024 / 1024).toFixed(1)} MiB`)
+        this.log(`Sending ${transferLabel(bundle)}: ${(bundle.total / 1024 / 1024).toFixed(1)} MiB`)
         await sendBundle(this.channel, bundle, () => this.closed || generation !== this.generation)
       } catch (error) {
         this.log(`Transfer: ${error instanceof Error ? error.message : error}`)
@@ -100,9 +108,9 @@ export class ClipboardSession {
     if (message.type === "offer") {
       this.receiveRevision = (await this.clipboard.read()).revision
       if (this.closed) return
-      this.log(`Receiving ${message.kind}…`)
     }
     let result = this.receiver.handle(message)
+    if (message.type === "offer") this.log(`Receiving ${transferLabel(message)}…`)
     if (!result) return
     // Do not overwrite something the user copied while a file transfer was running.
     let current = await this.clipboard.read()

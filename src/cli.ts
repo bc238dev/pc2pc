@@ -10,11 +10,12 @@ import { SecureChannel } from "./secure-channel.ts"
 import { pairingCredentials } from "./credentials.ts"
 import { NativeClipboard } from "./native.ts"
 import { LinuxClipboard } from "./linux.ts"
+import { runLinuxControl } from "./linux-control.ts"
 import { ClipboardSession } from "./session.ts"
 import { DEFAULT_LIMIT } from "./transfer.ts"
 import { controlMode, startControl } from "./control.ts"
 
-let help = `${pkg.name} — share clipboards and control Windows from a Mac
+let help = `${pkg.name} — share clipboards and control Windows or Linux from a Mac
 
   pc2pc [listen] [--bind <local-IP>]
   pc2pc connect <host>
@@ -24,7 +25,7 @@ The pairing key is saved after a successful connection.
 Windows clients allow the paired Mac server to control their mouse and keyboard.
 
   --control <edge>    Mac screen edge: left (default), right, top or bottom
-  --allow-control     Accept control on Windows (automatic with connect)
+  --allow-control     Accept control on Linux or Windows (automatic on Windows clients)
   --clipboard-only    Disable mouse and keyboard sharing
   --reset             Prompt again and replace the saved key after pairing
   PC2PC_PASSPHRASE    Environment override for unattended use
@@ -56,6 +57,7 @@ function hostOS() {
 }
 
 async function main() {
+  if (process.platform === "linux" && process.argv[2] === "--linux-control-helper") return runLinuxControl()
   let { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
