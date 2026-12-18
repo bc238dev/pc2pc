@@ -9,21 +9,22 @@ import { randomBytes } from "node:crypto"
 import { SecureChannel, parseKey } from "../src/secure-channel.ts"
 import { Receiver, prepareFiles, prepareContent, sendBundle, safeRelative } from "../src/transfer.ts"
 import { ClipboardSession } from "../src/session.ts"
+import { controlMode, startControl, validInput } from "../src/control.ts"
 
 function temporary(t) {
   let root = fs.mkdtempSync(path.join(os.tmpdir(), "pc2pc-bridge-test-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   return root
 }
-async function pair(t, otherKey) {
+async function pair(t, otherKey, clientControl, serverControl) {
   let key = randomBytes(32)
   let server = net.createServer()
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   let accepted = once(server, "connection")
   let socket = net.connect(server.address().port, "127.0.0.1")
   let [remote] = await accepted
-  let a = new SecureChannel(socket, key, true)
-  let b = new SecureChannel(remote, otherKey ?? key, false)
+  let a = new SecureChannel(socket, key, true, clientControl)
+  let b = new SecureChannel(remote, otherKey ?? key, false, serverControl)
   t.after(() => {
     a.close()
     b.close()
@@ -68,6 +69,56 @@ test("authenticated encrypted messages travel in both directions", async (t) => 
   let reverse = once(a, "message")
   b.send({ type: "reply" })
   assert.equal((await reverse)[0].type, "reply")
+})
+test("control is opt-in, platform-specific and rejects malformed commands", () => {
+  assert.equal(controlMode(), undefined)
+  assert.equal(controlMode("right", false, "darwin"), "send")
+  assert.equal(controlMode(undefined, true, "win32"), "receive")
+  assert.throws(() => controlMode("right", false, "win32"))
+  assert.throws(() => controlMode("up", false, "darwin"))
+  assert.throws(() => controlMode(undefined, true, "darwin"))
+  for (let event of ["button 3 1", "move 1 2\nkey 17 1", "key 1 2", "scroll 1 -", "screen 1 2"])
+    assert.equal(validInput(event), false)
+})
+test("clipboard-only peers reject input", async (t) => {
+  let { a, b } = await pair(t)
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let fault = once(b, "fault")
+  a.send({ type: "control", event: "move 1 1" })
+  assert.match((await fault)[0].message, /disabled/)
+})
+test("authenticated control coexists with clipboard frames and closes both helpers", async (t) => {
+  let folder = temporary(t)
+  let { a, b } = await pair(t, undefined, "receive", "send")
+  let [client, server] = await Promise.all([once(a, "ready"), once(b, "ready")])
+  assert.deepEqual([client, server], [["send"], ["receive"]])
+  let fake = (name, script) => [process.execPath, "-e", `
+    let fs = require("node:fs")
+    let file = process.argv[1]
+    process.stdin.on("end", () => fs.appendFileSync(file, "closed"))
+    process.stdin.resume()
+    ${script}
+  `, path.join(folder, name)]
+  startControl(b, "left", fake("mac", `
+    fs.writeFileSync(file, process.argv.slice(2).join(" ") + " ")
+    console.log("move 17 33\\nbutton 0 1\\nkey 65 1\\nscroll 0 -120\\nrelease")
+  `))
+  startControl(a, undefined, fake("win", `
+    process.stdin.on("data", chunk => fs.appendFileSync(file, chunk))
+    console.log("screen 1920 1080")
+  `))
+  let read = name => {
+    let file = path.join(folder, name)
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""
+  }
+  await until(() => read("win").endsWith("release\n"))
+  let received = once(a, "message")
+  b.send({ type: "received", accepted: true, id: "1" })
+  assert.equal((await received)[0].type, "received")
+  b.close()
+  await until(() => read("mac").endsWith("closed") && read("win").endsWith("closed"))
+  assert.equal(read("mac"), "left 1920 1080 closed")
+  assert.equal(read("win"), "move 17 33\nbutton 0 1\nkey 65 1\nscroll 0 -120\nrelease\nclosed")
 })
 test("incorrect pairing key cannot authenticate", async (t) => {
   let { a, b } = await pair(t, randomBytes(32))

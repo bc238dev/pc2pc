@@ -15,7 +15,9 @@ let files = [
   "LICENSE",
   "scripts/build-mac.sh",
   "native/macos/Clipboard.swift",
+  "native/macos/Control.swift",
   "native/windows/Clipboard.ps1",
+  "native/windows/Control.ps1",
 ]
 for (let file of files) {
   mkdirSync(`${dir}/${dirname(file)}`, { recursive: true })
@@ -40,7 +42,8 @@ manifest.scripts = {
   postinstall: `node -e "if(process.platform==='darwin')require('node:child_process').execFileSync('sh',['scripts/build-mac.sh'],{stdio:'inherit'})"`,
 }
 writeFileSync(`${dir}/package.json`, JSON.stringify(manifest, null, 2) + "\n")
-let result = spawnSync(process.execPath, [process.env.npm_execpath, "publish", ...process.argv.slice(2)], {
+let action = process.argv[2] === "--pack" ? ["pack", "--pack-destination", ".."] : ["publish", ...process.argv.slice(2)]
+let result = spawnSync(process.execPath, [process.env.npm_execpath, ...action], {
   cwd: dir,
   stdio: "inherit",
 })

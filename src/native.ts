@@ -12,11 +12,11 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>
 }
 
-export function nativeCommand(platform = process.platform): [string, ...string[]] {
+export function nativeCommand(platform = process.platform, control = false): [string, ...string[]] {
   let compiled = isSea()
   let root = compiled ? path.dirname(process.execPath) : path.dirname(import.meta.dirname)
   let helper = (directory: string, name: string) => path.join(root, compiled ? "" : directory, name)
-  if (platform === "darwin") return [helper("build", "pc2pc-bridge-clipboard")]
+  if (platform === "darwin") return [helper("build", control ? "pc2pc-control" : "pc2pc-bridge-clipboard")]
   if (platform === "win32")
     return [
       "powershell.exe",
@@ -25,7 +25,7 @@ export function nativeCommand(platform = process.platform): [string, ...string[]
       "-ExecutionPolicy",
       "Bypass",
       "-File",
-      helper("native/windows", "Clipboard.ps1"),
+      helper("native/windows", control ? "Control.ps1" : "Clipboard.ps1"),
     ]
   throw new Error(`Unsupported clipboard platform: ${platform}`)
 }

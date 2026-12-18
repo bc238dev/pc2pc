@@ -11,8 +11,10 @@ mkdirSync("dist", { recursive: true })
 if (process.platform === "darwin") {
   execFileSync("sh", ["scripts/build-mac.sh"], { stdio: "inherit" })
   copyFileSync("build/pc2pc-bridge-clipboard", "dist/pc2pc-bridge-clipboard")
+  copyFileSync("build/pc2pc-control", "dist/pc2pc-control")
 } else if (process.platform === "win32") {
   copyFileSync("native/windows/Clipboard.ps1", "dist/Clipboard.ps1")
+  copyFileSync("native/windows/Control.ps1", "dist/Control.ps1")
 }
 
 let output = process.platform === "win32" ? "dist/pc2pc.exe" : "dist/pc2pc"

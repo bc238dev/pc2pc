@@ -1,7 +1,8 @@
 {
   "name": "pc2pc",
-  "version": "0.1.0",
-  "description": "Share clipboard text, images, files and folders between two computers over an IP connection",
+  "version": "0.1.1",
+  "author": "omt66",
+  "description": "Share clipboard text, images, files and folders, with optional Mac-to-Windows mouse and keyboard control",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -10,10 +11,11 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "publish": "node scripts/publish.mjs",
+    "pack:local": "node scripts/publish.mjs --pack",
     "start": "node src/cli.ts",
     "test": "node --test",
     "build:mac": "sh scripts/build-mac.sh",
-    "test:mac": "npm run build:mac && build/pc2pc-bridge-clipboard --self-test && node scripts/smoke-mac.mjs"
+    "test:mac": "npm run build:mac && build/pc2pc-control --self-test && build/pc2pc-bridge-clipboard --self-test && node scripts/smoke-mac.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.11"

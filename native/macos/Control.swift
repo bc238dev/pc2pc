@@ -1,0 +1,169 @@
+import AppKit
+
+// Depth increases away from the shared edge. Offset runs along that edge.
+struct Crossing {
+    let edge: String
+    let width: Int
+    let height: Int
+    var depth = 0
+    var offset = 0
+    var horizontal: Bool { edge == "right" || edge == "left" }
+    var forward: Bool { edge == "right" || edge == "bottom" }
+    var length: Int { (horizontal ? height : width) - 1 }
+    var extent: Int { (horizontal ? width : height) - 1 }
+
+    func outward(_ dx: Int, _ dy: Int) -> Int {
+        (horizontal ? dx : dy) * (forward ? 1 : -1)
+    }
+    mutating func enter(_ point: CGPoint, _ bounds: CGRect, _ dx: Int, _ dy: Int) -> Bool {
+        let p = horizontal ? point.x : point.y
+        let start = horizontal ? bounds.minX : bounds.minY
+        let end = horizontal ? bounds.maxX : bounds.maxY
+        guard outward(dx, dy) > 0, forward ? p >= end - 1 : p <= start,
+              bounds.insetBy(dx: -1, dy: -1).contains(point) else { return false }
+        let ratio = horizontal ? (point.y - bounds.minY) / bounds.height : (point.x - bounds.minX) / bounds.width
+        offset = min(length, max(0, Int(ratio * CGFloat(length))))
+        depth = min(3, extent)
+        return true
+    }
+    mutating func move(_ dx: Int, _ dy: Int) -> Bool {
+        depth = min(extent, depth + outward(dx, dy))
+        offset = min(length, max(0, offset + (horizontal ? dy : dx)))
+        return depth >= 0
+    }
+    var position: String {
+        let p = forward ? depth : extent - depth
+        return horizontal ? "move \(p) \(offset)" : "move \(offset) \(p)"
+    }
+    func restore(_ bounds: CGRect) -> CGPoint {
+        let ratio = CGFloat(offset) / CGFloat(max(1, length))
+        if horizontal {
+            return CGPoint(x: forward ? bounds.maxX - 12 : bounds.minX + 12,
+                           y: bounds.minY + ratio * (bounds.height - 1))
+        }
+        return CGPoint(x: bounds.minX + ratio * (bounds.width - 1),
+                       y: forward ? bounds.maxY - 12 : bounds.minY + 12)
+    }
+}
+
+// Mac hardware codes to Windows virtual keys, using physical US key positions.
+let keys: [Int64: Int] = [
+    0:65,1:83,2:68,3:70,4:72,5:71,6:90,7:88,8:67,9:86,11:66,12:81,13:87,14:69,15:82,
+    16:89,17:84,18:49,19:50,20:51,21:52,22:54,23:53,24:187,25:57,26:55,27:189,28:56,
+    29:48,30:221,31:79,32:85,33:219,34:73,35:80,36:13,37:76,38:74,39:222,40:75,41:186,
+    42:220,43:188,44:191,45:78,46:77,47:190,48:9,49:32,50:192,51:8,65:110,67:106,
+    69:107,75:111,76:13,78:109,82:96,83:97,84:98,85:99,86:100,87:101,88:102,89:103,
+    91:104,92:105,96:116,97:117,98:118,99:114,100:119,101:120,103:122,109:121,111:123,
+    115:36,116:33,117:46,118:115,119:35,120:113,121:34,122:112,123:37,124:39,125:40,126:38
+]
+let modifiers: [(CGEventFlags, Int)] = [(.maskShift,16),(.maskControl,17),(.maskAlternate,18),(.maskCommand,91)]
+
+func send(_ line: String) {
+    print(line)
+    fflush(stdout)
+}
+
+final class Controller {
+    var crossing: Crossing
+    var active = false
+    var held = Set<Int>()
+    var tap: CFMachPort?
+    init(_ crossing: Crossing) { self.crossing = crossing }
+
+    func leave() {
+        guard active else { return }
+        active = false
+        held.removeAll()
+        CGWarpMouseCursorPosition(crossing.restore(CGDisplayBounds(CGMainDisplayID())))
+        CGDisplayShowCursor(CGMainDisplayID())
+        send("release")
+    }
+    func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let original = Unmanaged.passUnretained(event)
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            leave()
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return original
+        }
+        let dx = Int(event.getIntegerValueField(.mouseEventDeltaX))
+        let dy = Int(event.getIntegerValueField(.mouseEventDeltaY))
+        if !active {
+            guard type == .mouseMoved, modifiers.allSatisfy({ !event.flags.contains($0.0) }),
+                  crossing.enter(event.location, CGDisplayBounds(CGMainDisplayID()), dx, dy) else { return original }
+            active = true
+            CGDisplayHideCursor(CGMainDisplayID())
+            send(crossing.position)
+            return nil
+        }
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if crossing.move(dx, dy) { send(crossing.position) } else { leave() }
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+            if (0...2).contains(button) { send("button \(button) \(down ? 1 : 0)") }
+        case .scrollWheel:
+            let scale: Int64 = event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 ? 120 : 10
+            let x = event.getIntegerValueField(scale == 120 ? .scrollWheelEventDeltaAxis2 : .scrollWheelEventPointDeltaAxis2)
+            let y = event.getIntegerValueField(scale == 120 ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventPointDeltaAxis1)
+            send("scroll \(-x * scale) \(y * scale)")
+        case .flagsChanged:
+            for (flag, key) in modifiers {
+                let down = event.flags.contains(flag)
+                if down == held.contains(key) { continue }
+                if down { held.insert(key) } else { held.remove(key) }
+                send("key \(key) \(down ? 1 : 0)")
+            }
+        case .keyDown, .keyUp:
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if code == 53 { leave() }
+            else if let key = keys[code] { send("key \(key) \(type == .keyDown ? 1 : 0)") }
+        default: return original
+        }
+        return nil
+    }
+}
+
+if CommandLine.arguments.dropFirst().first == "--self-test" {
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+    for (edge, x, y, dx, dy, start) in [
+        ("right",799,300,1,0,"move 3 540"), ("left",0,300,-1,0,"move 1917 540"),
+        ("bottom",400,599,0,1,"move 960 3"), ("top",400,0,0,-1,"move 960 1077")
+    ] {
+        var c = Crossing(edge: edge, width: 1921, height: 1081)
+        let point = CGPoint(x: x, y: y)
+        precondition(!c.enter(point, bounds, -dx, -dy))
+        precondition(c.enter(point, bounds, dx, dy) && c.position == start)
+        precondition(c.move(80 * dx, 80 * dy) && !c.move(-84 * dx, -84 * dy))
+        precondition(bounds.contains(c.restore(bounds)))
+    }
+    print("PASS: all four screen edges")
+    exit(0)
+}
+
+let args = CommandLine.arguments
+guard args.count == 4, let w = Int(args[2]), let h = Int(args[3]), w > 0, h > 0 else { exit(1) }
+let controller = Controller(Crossing(edge: args[1], width: w, height: h))
+let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+    .rightMouseDown, .rightMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseUp,
+    .otherMouseDragged, .scrollWheel, .keyDown, .keyUp, .flagsChanged]
+let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+    options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
+        controller.handle(type, event)
+    }, userInfo: nil) else {
+    fputs("Allow your terminal or pc2pc-control in System Settings > Privacy & Security > Accessibility, then restart pc2pc.\n", stderr)
+    exit(1)
+}
+controller.tap = tap
+CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+CGEvent.tapEnable(tap: tap, enable: true)
+DispatchQueue.global().async {
+    while readLine() != nil {}
+    DispatchQueue.main.async {
+        controller.leave()
+        exit(0)
+    }
+}
+send("ready")
+CFRunLoopRun()

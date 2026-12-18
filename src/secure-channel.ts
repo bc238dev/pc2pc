@@ -25,10 +25,12 @@ export class SecureChannel extends EventEmitter {
   private peerEnded = false
   private closeReason?: string
   private paused = false
+  private control?: "send" | "receive"
 
-  constructor(socket: Socket, key: Buffer, initiator: boolean) {
+  constructor(socket: Socket, key: Buffer, initiator: boolean, control?: "send" | "receive") {
     super()
     this.socket = socket
+    this.control = control
     this.hello = Buffer.concat([MAGIC, Buffer.from([initiator ? 1 : 0]), randomBytes(32)])
     this.key = key
     socket.setNoDelay(true)
@@ -93,7 +95,7 @@ export class SecureChannel extends EventEmitter {
       this.txKey = derive(this.hello[4] ? "client" : "server")
       this.rxKey = derive(this.hello[4] ? "server" : "client")
       this.pending = this.pending.subarray(HELLO_SIZE)
-      this.send({ type: "authenticate", version: 1 })
+      this.send({ type: "authenticate", version: 1, control: this.control })
     }
     while (!this.paused && !this.socket.destroyed && this.pending.length >= 4) {
       let size = this.pending.readUInt32BE(0)
@@ -113,7 +115,9 @@ export class SecureChannel extends EventEmitter {
           throw new Error("Authentication required.")
         this.authenticated = true
         this.socket.setTimeout(0)
-        this.emit("ready")
+        this.emit("ready", message.control)
+      } else if (message.type === "control") {
+        if (!this.emit("control", message.event)) throw new Error("Remote control is disabled.")
       } else this.emit("message", message)
     }
   }
