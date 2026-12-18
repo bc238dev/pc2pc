@@ -63,6 +63,8 @@ let keys: [Int64: Int] = [
     115:36,116:33,117:46,118:115,119:35,120:113,121:34,122:112,123:37,124:39,125:40,126:38
 ]
 let modifiers: [(CGEventFlags, Int)] = [(.maskShift,16),(.maskControl,17),(.maskAlternate,18),(.maskCommand,91)]
+// Prefer Return (36) over keypad Enter (76) for VK_RETURN.
+let macKeys = Dictionary(keys.map { ($0.value, CGKeyCode($0.key)) }, uniquingKeysWith: min)
 
 func output(_ id: Int, _ line: String) {
     print("\(id) \(line)")
@@ -206,20 +208,24 @@ final class MouseReceiver {
         lastClick = nil
     }
 
+    func shortcut(_ key: Int, shift: Bool) {
+        guard let code = macKeys[key],
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { return }
+        for event in [down, up] {
+            event.flags = shift ? [.maskCommand, .maskShift] : .maskCommand
+            post(event)
+        }
+    }
+
     func apply(_ line: String) {
         if line == "release" { release(); return }
-        if line == "paste" {
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { return }
-            for event in [down, up] {
-                event.flags = .maskCommand
-                post(event)
-            }
-            return
-        }
+        if line == "paste" { shortcut(86, shift: false); return }
         let args = line.split(separator: " ")
         guard args.count == 3, let a = Int(args[1]), let b = Int(args[2]) else { return }
         switch args[0] {
+        case "shortcut" where (0...1).contains(b):
+            shortcut(a, shift: b == 1)
         case "move" where (0..<Int(bounds.width)).contains(a) && (0..<Int(bounds.height)).contains(b):
             point = CGPoint(x: bounds.minX + CGFloat(a), y: bounds.minY + CGFloat(b))
             if let index = held.min() {
@@ -247,7 +253,7 @@ if CommandLine.arguments.dropFirst().first == "--receive-mouse" {
     }
     let bounds = CGDisplayBounds(CGMainDisplayID())
     let receiver = MouseReceiver(bounds) { $0.post(tap: .cghidEventTap) }
-    print("screen \(Int(bounds.width)) \(Int(bounds.height)) paste")
+    print("screen \(Int(bounds.width)) \(Int(bounds.height)) paste shortcuts")
     fflush(stdout)
     while let line = readLine() { receiver.apply(line) }
     receiver.release()
@@ -296,7 +302,16 @@ if CommandLine.arguments.dropFirst().first == "--self-test" {
     }
     precondition(posted[0].location == CGPoint(x: 799, y: 300))
     precondition(posted[6].location == CGPoint(x: 500, y: 200))
-    print("PASS: Mac mouse receive, drag, scroll, release and Command+V")
+    for shift in [0, 1] {
+        posted.removeAll()
+        receiver.apply("shortcut 90 \(shift)")
+        precondition(posted.map { $0.type } == [.keyDown, .keyUp])
+        for event in posted {
+            precondition(event.flags == (shift == 1 ? [.maskCommand, .maskShift] : .maskCommand))
+            precondition(event.getIntegerValueField(.keyboardEventKeycode) == 6)
+        }
+    }
+    print("PASS: Mac mouse receive, drag, scroll, release, Command+V, Command+Z and Shift+Command+Z")
     print("PASS: all four screen edges and shared edge routing")
     exit(0)
 }

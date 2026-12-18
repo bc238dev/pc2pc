@@ -34,7 +34,9 @@ A **Windows server** shares its mouse with a paired **Mac client** by default. O
 
 Move past the outside edge of the PC displays to enter the Mac’s main screen. You can still cross between PC monitors normally. Move back across the same boundary or press **Esc** on the PC to return. Clicks, dragging and scrolling follow the mouse.
 
-While the pointer is on the Mac, click the destination and press **Ctrl+V** on the PC to paste with **Command+V** on the Mac. Other typing stays on the PC. For large transfers, wait for **Peer clipboard ready** before pasting. Use `--clipboard-only` on either computer to disable control.
+While the pointer is on the Mac, **Ctrl** shortcuts on the PC use **Command** on the Mac. For example, **Ctrl+Z** sends **Command+Z** to undo, and **Ctrl+Shift+Z** sends **Command+Shift+Z** to redo. Ordinary typing stays on the PC. Windows shortcuts already reserved by another app may remain local.
+
+Click the destination and press **Ctrl+V** to paste. For large transfers, wait for **Peer clipboard ready** before pasting. Use `--clipboard-only` on either computer to disable control.
 
 A **Mac server** routes mouse and keyboard input to Windows or opted-in Linux clients.
 

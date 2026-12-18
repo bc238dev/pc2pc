@@ -127,7 +127,7 @@ for (let [side, y] of [["top", 1077], ["bottom", 3]]) {
   })
 }
 
-test("PC Ctrl+V follows a fresh copy to the active Mac and stops on release", async t => {
+test("PC Ctrl shortcuts only reach the active Mac and Ctrl+V waits for a fresh copy", async t => {
   let folder = temporary(t)
   let file = path.join(folder, "input")
   let { a, b } = await pair(t, undefined, "receive-mouse", "send-mouse", new ServerSides(), "left")
@@ -141,13 +141,16 @@ test("PC Ctrl+V follows a fresh copy to the active Mac and stops on release", as
   startControl(b, "left", { router, log() {}, preparePaste: () => session.preparePaste() })
   startControl(a, undefined, { log() {}, command: [process.execPath, "-e", `
     process.stdin.on("data", chunk => require("node:fs").appendFileSync(process.argv[1], chunk))
-    console.log("screen 800 600 paste")
+    console.log("screen 800 600 paste shortcuts")
   `, file] })
   await until(() => input)
-  assert.equal(registration, "800 600 paste")
+  assert.equal(registration, "800 600 paste shortcuts")
   let pasted = []
   a.on("control", event => { if (event === "paste") pasted.push(mac.content.text) })
+  input("shortcut 90 0")
   input("move 1 1")
+  input("shortcut 90 0")
+  input("shortcut 90 1")
   pc.copy({ kind: "text", text: "just copied" })
   input("paste")
   await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("paste\n"))
@@ -156,12 +159,24 @@ test("PC Ctrl+V follows a fresh copy to the active Mac and stops on release", as
   input("paste")
   input("release")
   input("paste")
+  input("shortcut 90 0")
   await until(() => fs.readFileSync(file, "utf8").endsWith("release\n"))
   assert.deepEqual(pasted, ["just copied"])
-  assert.equal(fs.readFileSync(file, "utf8"), "move 1 1\npaste\nbutton 0 1\nrelease\n")
+  assert.equal(fs.readFileSync(file, "utf8"), "move 1 1\nshortcut 90 0\nshortcut 90 1\npaste\nbutton 0 1\nrelease\n")
   let fault = once(a, "fault")
   b.send({ type: "control", event: "paste" })
   assert.match((await fault)[0].message, /Invalid remote input/)
+})
+
+test("paste-only Mac clients keep their original Windows hotkey registration", async t => {
+  let { a, b } = await pair(t, undefined, "receive-mouse", "send-mouse", new ServerSides(), "left")
+  await Promise.all([once(a, "ready"), once(b, "ready")])
+  let registration
+  let router = { add(command, channel, edge, size) { registration = size } }
+  startControl(b, "left", { router, log() {} })
+  a.send({ type: "control", event: "screen 800 600", paste: true })
+  await until(() => registration)
+  assert.equal(registration, "800 600 paste")
 })
 
 test("Mac Command and Control share remote Ctrl across shortcuts and releases", () => {

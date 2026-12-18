@@ -149,7 +149,7 @@ public static class MouseSender {
 
     class Screen {
         public string id, edge, name;
-        public bool paste;
+        public bool paste, shortcuts;
         public int width, height;
         public bool horizontal { get { return edge == "left" || edge == "right"; } }
         public bool forward { get { return edge == "right" || edge == "bottom"; } }
@@ -159,7 +159,7 @@ public static class MouseSender {
     static List<Screen> screens = new List<Screen>();
     static List<Rect> monitors = new List<Rect>();
     static Screen active;
-    static bool pasteRegistered;
+    static HashSet<int> hotkeys = new HashSet<int>();
     static Rect source;
     static int depth, offset, section, count;
     static Hook callback = Handle;
@@ -178,7 +178,8 @@ public static class MouseSender {
             screens.RemoveAll(s => s.id == args[1]);
         } else if (args[0] == "add") {
             screens.Add(new Screen { id = args[1], edge = args[2], name = args[3],
-                width = int.Parse(args[4]), height = int.Parse(args[5]), paste = args.Length == 7 && args[6] == "paste" });
+                width = int.Parse(args[4]), height = int.Parse(args[5]), paste = args.Length >= 7 && args[6] == "paste",
+                shortcuts = args.Length == 8 && args[7] == "shortcuts" });
             screens.Sort((a,b) => StringComparer.Ordinal.Compare(a.name, b.name));
             Emit(args[1], "ready");
         }
@@ -240,10 +241,8 @@ public static class MouseSender {
     }
     static void Leave() {
         if (active == null) return;
-        if (pasteRegistered) {
-            UnregisterHotKey(IntPtr.Zero, 1);
-            pasteRegistered = false;
-        }
+        foreach (int id in hotkeys) UnregisterHotKey(IntPtr.Zero, id);
+        hotkeys.Clear();
         Point p = Restore();
         Emit(active.id, "release");
         active = null;
@@ -265,11 +264,7 @@ public static class MouseSender {
                     active = null;
                     return false;
                 }
-                // Reserve only Ctrl+V while on a Mac that supports paste.
-                if (active.paste) {
-                    pasteRegistered = RegisterHotKey(IntPtr.Zero, 1, 0x4002, 0x56); // MOD_NOREPEAT | MOD_CONTROL, V
-                    if (!pasteRegistered) Emit(active.id, "paste-unavailable");
-                }
+                if (active.paste) RegisterShortcuts();
             } else if (!Move(dx, dy)) { Leave(); return true; }
             Emit(active.id, Position());
             return true;
@@ -290,8 +285,28 @@ public static class MouseSender {
             return new IntPtr(1);
         return CallNextHookEx(IntPtr.Zero, code, message, data);
     }
-    static void HandleMessage(int message) {
-        if (message == 0x0312 && pasteRegistered) Emit(active.id, "paste"); // WM_HOTKEY
+    // Only reserve combinations with a corresponding Mac key in Control.swift.
+    static bool ShortcutKey(int key) {
+        return key == 8 || key == 9 || key == 13 || (key >= 32 && key <= 40) || key == 46 ||
+            (key >= 48 && key <= 57) || (key >= 65 && key <= 90) ||
+            (key >= 96 && key <= 122 && key != 108) || // keypad and F1-F11 (F12 is reserved)
+            (key >= 186 && key <= 192) || (key >= 219 && key <= 222);
+    }
+    static void RegisterShortcuts() {
+        // Use the low byte of the hotkey ID for the virtual key and bit 8 for Shift.
+        for (int key = 0; key < 256; key++) {
+            if (key != 86 && (!active.shortcuts || !ShortcutKey(key))) continue;
+            uint modifiers = key == 86 ? 0x4002u : 2u; // Ctrl, no repeat for paste
+            if (RegisterHotKey(IntPtr.Zero, key, modifiers, (uint)key)) hotkeys.Add(key);
+            else if (key == 86) Emit(active.id, "paste-unavailable");
+            if (active.shortcuts && RegisterHotKey(IntPtr.Zero, key + 256, 6, (uint)key))
+                hotkeys.Add(key + 256); // Ctrl+Shift
+        }
+    }
+    static void HandleHotKey(int id) {
+        if (!hotkeys.Contains(id)) return;
+        // Plain Ctrl+V must still wait for clipboard synchronization.
+        Emit(active.id, id == 86 ? "paste" : "shortcut " + (id & 255) + " " + (id >> 8));
     }
     static void RefreshMonitors() {
         monitors.Clear();
@@ -319,7 +334,8 @@ public static class MouseSender {
             });
             int ticks = 0;
             while (!stopping && GetMessage(msg, IntPtr.Zero, 0, 0) > 0) {
-                HandleMessage(Marshal.ReadInt32(msg, IntPtr.Size));
+                if (Marshal.ReadInt32(msg, IntPtr.Size) == 0x0312) // WM_HOTKEY
+                    HandleHotKey(Marshal.ReadIntPtr(msg, 2 * IntPtr.Size).ToInt32());
                 string line;
                 while (commands.TryDequeue(out line)) Configure(line);
                 if (active != null && GetAsyncKeyState(27) < 0) Leave();
@@ -372,18 +388,22 @@ public static class MouseSender {
         if (!Enter(new Point(960,-1450),0,-25) || Position() != "move 960 1077" ||
             !Enter(new Point(960,2170),0,25) || Position() != "move 960 3")
             throw new Exception("Fast vertical crossings");
-        Configure("add 6 top top2 1921 1081 paste");
-        if (!Enter(new Point(1600,-1440),0,-1) || active.id != "6" || !active.paste || Position() != "move 960 1077")
+        Configure("add 6 top top2 1921 1081 paste shortcuts");
+        if (!Enter(new Point(1600,-1440),0,-1) || active.id != "6" || !active.paste || !active.shortcuts || Position() != "move 960 1077")
             throw new Exception("Shared top edge");
         string line;
         while (output.TryTake(out line)) {}
-        pasteRegistered = true;
-        HandleMessage(0x0113); // WM_TIMER
-        HandleMessage(0x0312);
-        pasteRegistered = false;
-        HandleMessage(0x0312);
-        if (!output.TryTake(out line) || line != "6 paste" || output.Count != 0) throw new Exception("Paste routing");
-        Console.WriteLine("PASS: Windows three-monitor edges, shared routing, paste and return (simulated)");
+        if (!ShortcutKey(90) || ShortcutKey(27)) throw new Exception("Shortcut keys");
+        hotkeys.UnionWith(new int[] { 86, 90, 90 + 256 });
+        HandleHotKey(86);
+        HandleHotKey(90);
+        HandleHotKey(90 + 256);
+        hotkeys.Clear();
+        HandleHotKey(90);
+        if (!output.TryTake(out line) || line != "6 paste" ||
+            !output.TryTake(out line) || line != "6 shortcut 90 0" ||
+            !output.TryTake(out line) || line != "6 shortcut 90 1" || output.Count != 0) throw new Exception("Shortcut routing");
+        Console.WriteLine("PASS: Windows three-monitor edges, shared routing, shortcuts and return (simulated)");
     }
 }
 '@
