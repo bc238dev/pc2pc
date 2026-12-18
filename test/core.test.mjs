@@ -121,6 +121,7 @@ for (let [side, y] of [["top", 1077], ["bottom", 3]]) {
     await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("release\n"))
     assert.equal(fs.readFileSync(file, "utf8"), `move 960 ${y}\nbutton 0 1\nrelease\n`)
     assert.equal(lines.filter(line => line.includes(`PC's ${side} edge`)).length, 2)
+    assert.equal(lines.filter(line => line.includes("Keyboard forwarding unconfirmed")).length, 2)
     let fault = once(a, "fault")
     b.send({ type: "control", event: "key 65 1" })
     assert.match((await fault)[0].message, /Invalid remote input/)
@@ -174,23 +175,29 @@ test("PC keys and trackpad drags reach only the active keyboard-capable Mac", as
   let { a, b } = await pair(t, undefined, "receive-mouse", "send-mouse", new ServerSides(), "left")
   await Promise.all([once(a, "ready"), once(b, "ready")])
   let input
+  let lines = []
+  let log = line => lines.push(line)
   let router = { add(command, channel, edge, size, send) {
     assert.equal(size, "800 600 paste shortcuts keyboard")
     input = send
   } }
-  startControl(b, "left", { router, log() {} })
-  startControl(a, undefined, { log() {}, command: [process.execPath, "-e", `
+  startControl(b, "left", { router, log })
+  startControl(a, undefined, { log, command: [process.execPath, "-e", `
     process.stdin.on("data", chunk => require("node:fs").appendFileSync(process.argv[1], chunk))
     console.log("screen 800 600 paste shortcuts keyboard")
   `, file] })
   await until(() => input)
   let events = ["move 700 200", "key 16 1", "key 65 1", "key 65 0", "key 16 0",
     "button 0 1", "move 500 300", "button 0 0", "release"]
+  input("ready keyboard")
   input("key 66 1")
   events.forEach(input)
   input("key 67 1")
   await until(() => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("release\n"))
   assert.equal(fs.readFileSync(file, "utf8"), events.join("\n") + "\n")
+  assert.equal(lines.filter(line => line.includes("Keyboard forwarding unconfirmed")).length, 0)
+  assert.equal(lines.filter(line => line.includes("Forwarding keyboard input")).length, 1)
+  assert.equal(lines.filter(line => line.includes("Received keyboard input")).length, 1)
   let fault = once(a, "fault")
   b.send({ type: "control", event: "key 65 1" })
   assert.match((await fault)[0].message, /Invalid remote input/)

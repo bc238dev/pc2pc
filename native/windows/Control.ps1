@@ -181,12 +181,13 @@ public static class MouseSender {
             if (active != null && active.id == args[1]) Leave();
             screens.RemoveAll(s => s.id == args[1]);
         } else if (args[0] == "add") {
-            screens.Add(new Screen { id = args[1], edge = args[2], name = args[3],
+            Screen screen = new Screen { id = args[1], edge = args[2], name = args[3],
                 width = int.Parse(args[4]), height = int.Parse(args[5]), paste = args.Length >= 7 && args[6] == "paste",
                 shortcuts = args.Length >= 8 && args[7] == "shortcuts",
-                keyboard = args.Length == 9 && args[8] == "keyboard" });
+                keyboard = args.Length == 9 && args[8] == "keyboard" };
+            screens.Add(screen);
             screens.Sort((a,b) => StringComparer.Ordinal.Compare(a.name, b.name));
-            Emit(args[1], "ready");
+            Emit(screen.id, screen.keyboard ? "ready keyboard" : "ready");
         }
     }
 
@@ -622,7 +623,7 @@ public static class MouseSender {
         CaptureKey(162, true); CaptureKey(86, true); CaptureKey(86, true); CaptureKey(162, false); CaptureKey(86, false);
         TouchFrame(3, 100, 300); TouchFrame(3, 102, 301); TouchFrame(0, 0, 0);
         TouchFrame(3, 100, 300); TouchFrame(3, 120, 290); TouchFrame(3, 141, 310); TouchFrame(2, 141, 310);
-        foreach (string expected in new string[] { "ready", "key 16 1", "key 65 1", "key 65 1", "key 65 0",
+        foreach (string expected in new string[] { "ready keyboard", "key 16 1", "key 65 1", "key 65 1", "key 65 0",
             "key 16 0", "key 17 1", "paste", "key 17 0", "button 0 1", "move 23 530", "move 44 550", "button 0 0" })
             if (!output.TryTake(out line) || line != "7 " + expected) throw new Exception("Expected " + expected + ", got " + line);
         if (output.Count != 0 || pressed.Count != 0 || pasting || dragging) throw new Exception("Stuck input");
